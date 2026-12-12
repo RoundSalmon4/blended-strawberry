@@ -4,6 +4,7 @@ on:
   workflow_call:
   schedule:
     - cron: '0 0 * * *'  # This runs the action every day at midnight UTC
+  # Schedule trigger re-registered after account reinstatement (Nov 2026 suspension)
   workflow_dispatch:  # Allows manual triggering of the workflow
 
 jobs:

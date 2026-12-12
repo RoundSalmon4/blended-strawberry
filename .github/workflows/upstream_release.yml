@@ -3,6 +3,7 @@ name: Upstream Release Watcher
 on:
   schedule:
     - cron: '0 */4 * * *'
+  # Schedule trigger re-registered after account reinstatement (Nov 2026 suspension)
   workflow_dispatch:
 
 permissions:
