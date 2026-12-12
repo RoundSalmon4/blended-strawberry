@@ -117,6 +117,7 @@ Player::Player(const SharedPtr<TaskManager> task_manager, const SharedPtr<UrlHan
   QObject::connect(timer_save_volume_, &QTimer::timeout, this, &Player::SaveVolume);
 
   QObject::connect(&*url_handlers, &UrlHandlers::Registered, this, &Player::UrlHandlerRegistered);
+  QObject::connect(&*url_handlers, &UrlHandlers::UnRegistered, this, &Player::UrlHandlerUnregistered);
 
 }
 
@@ -181,6 +182,17 @@ void Player::ReloadSettings() {
 void Player::UrlHandlerRegistered(UrlHandler *url_handler) const {
 
   QObject::connect(url_handler, &UrlHandler::AsyncLoadComplete, this, &Player::HandleLoadResult);
+
+}
+
+void Player::UrlHandlerUnregistered(UrlHandler *url_handler) {
+
+  // The URLs which are loading are not completed by the URL handler anymore, like when the streaming service was disabled, so they can be loaded again when a URL handler for them is registered again.
+  const QString scheme = url_handler->scheme();
+  loading_async_.removeIf([&scheme](const QUrl &url) { return url.scheme() == scheme; });
+  if (current_track_loading_url_.scheme() == scheme) {
+    current_track_loading_url_.clear();
+  }
 
 }
 
@@ -770,7 +782,7 @@ uint Player::GetVolume() const {
 
 void Player::SetVolumeFromSlider(const int value) {
 
-  const uint volume = static_cast<uint>(qBound(0, value, 100));
+  const uint volume = static_cast<uint>(std::clamp(value, 0, 100));
   if (volume != volume_) {
     volume_ = volume;
     engine_->SetVolume(volume);
@@ -785,7 +797,7 @@ void Player::SetVolumeFromSlider(const int value) {
 
 void Player::SetVolumeFromEngine(const uint volume) {
 
-  const uint new_volume = qBound(0U, volume, 100U);
+  const uint new_volume = std::clamp(volume, 0U, 100U);
   if (new_volume != volume_) {
     volume_ = new_volume;
     Q_EMIT VolumeChanged(new_volume);
@@ -800,7 +812,7 @@ void Player::SetMuteFromEngine(const bool mute) {
 
 void Player::SetVolume(const uint volume) {
 
-  const uint new_volume = qBound(0U, volume, 100U);
+  const uint new_volume = std::clamp(volume, 0U, 100U);
   if (new_volume != volume_) {
     volume_ = new_volume;
     engine_->SetVolume(new_volume);
@@ -833,6 +845,12 @@ void Player::VolumeDown() {
 
 void Player::PlayAt(const int index, const bool pause, const quint64 offset_nanosec, EngineBase::TrackChangeFlags change, const Playlist::AutoScroll autoscroll, const bool reshuffle, const bool force_inform) {
 
+  // An index which is not in the playlist, like the next track in the queue when the queue is empty, doesn't change the track, otherwise the track would be taken as skipped, and the current track would be cleared while the engine still has it.
+  if (!playlist_manager_->active()->has_item_at(index)) {
+    qLog(Debug) << "Not playing index" << index << "which is not in the playlist";
+    return;
+  }
+
   pause_time_ = pause ? QDateTime::currentDateTime() : QDateTime();
   play_offset_nanosec_ = offset_nanosec;
   playing_start_position_ = -1;
@@ -850,6 +868,9 @@ void Player::PlayAt(const int index, const bool pause, const quint64 offset_nano
   if (current_item_ && playlist_manager_->active()->has_item_at(index) && current_item_->EffectiveMetadata().IsOnSameAlbum(playlist_manager_->active()->item_at(index)->EffectiveMetadata())) {
     change |= EngineBase::TrackChangeType::SameAlbum;
   }
+
+  // The current track can be played again, like when it's restarted with Previous or repeated.
+  const bool same_item = current_item_ && playlist_manager_->active()->item_at(index) == current_item_;
 
   if (reshuffle) playlist_manager_->active()->ReshuffleIndices();
 
@@ -876,6 +897,11 @@ void Player::PlayAt(const int index, const bool pause, const quint64 offset_nano
     if (end_time_s < (current_song.length_nanosec() / 1'000'000'000L)) {
       play_end_sec_ = end_time_s;
     }
+  }
+
+  // The track ID for MPRIS is the same when the current track is played again, so the position is only taken as changed when it's seeked, otherwise the clients keep counting from the previous position.
+  if (same_item) {
+    Q_EMIT Seeked(static_cast<qint64>(play_offset_nanosec_ / 1000));
   }
 
   // A stream URL from an earlier playback of the item can have expired, or contain credentials that are not valid anymore, load it with the URL handler again.

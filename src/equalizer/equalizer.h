@@ -32,6 +32,8 @@
 #include <QDataStream>
 #include <QString>
 
+#include "constants/equalizerconstants.h"
+
 class QWidget;
 class QTimer;
 
@@ -45,7 +47,7 @@ class Equalizer : public QDialog {
   explicit Equalizer(QWidget *parent = nullptr);
   ~Equalizer() override;
 
-  static constexpr int kBands = 10;
+  static constexpr int kBands = EqualizerConstants::kBandCount;
 
   struct Params {
     Params();
@@ -91,12 +93,16 @@ class Equalizer : public QDialog {
   EqualizerSlider *AddSlider(const QString &label);
   void LoadDefaultPresets();
   void AddPreset(const QString &name, const Params &params);
+  static QString PresetEnteredName(const QString &name);
+  QString PresetDisplayName(const QString &name) const;
+  void UpdatePresetDisplayNames();
   void LoadPreset(const QString &name);
   void ReloadSettings();
   void SetParams(const Params &params);
   void SaveCurrentParams();
   void SaveLater();
   QString SaveCurrentPreset();
+  void SetStereoBalancerControlsEnabled(const bool enabled);
 
  private:
   Ui_Equalizer *ui_;

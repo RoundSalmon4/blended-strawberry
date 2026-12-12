@@ -2,7 +2,7 @@
  * Strawberry Music Player
  * This file was part of Clementine.
  * Copyright 2010, David Sansome <me@davidsansome.com>
- * Copyright 2019-2021, Jonas Kvinge <jonas@jkvinge.net>
+ * Copyright 2019-2026, Jonas Kvinge <jonas@jkvinge.net>
  *
  * Strawberry is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -29,17 +29,17 @@
 
 #include "includes/shared_ptr.h"
 #include "core/logging.h"
-#include "tagreader/tagreaderclient.h"
+#include "tagger/taggerclient.h"
 #include "collection/collectionbackend.h"
 #include "constants/playlistsettings.h"
 #include "parserbase.h"
 
 using namespace Qt::Literals::StringLiterals;
 
-ParserBase::ParserBase(const SharedPtr<TagReaderClient> tagreader_client, const SharedPtr<CollectionBackendInterface> collection_backend, QObject *parent)
-    : QObject(parent), tagreader_client_(tagreader_client), collection_backend_(collection_backend) {}
+ParserBase::ParserBase(const SharedPtr<TaggerClient> tagger_client, const SharedPtr<CollectionBackendInterface> collection_backend, QObject *parent)
+    : QObject(parent), tagger_client_(tagger_client), collection_backend_(collection_backend) {}
 
-void ParserBase::LoadSong(const QString &filename_or_url, const qint64 beginning, const int track, const QDir &dir, Song *song, const bool collection_lookup) const {
+void ParserBase::LoadSong(const QString &filename_or_url, const qint64 beginning, const int track, const QDir &dir, Song &song, const bool collection_lookup) const {
 
   if (filename_or_url.isEmpty()) {
     return;
@@ -50,21 +50,21 @@ void ParserBase::LoadSong(const QString &filename_or_url, const qint64 beginning
   static const QRegularExpression regex_url_schema(QStringLiteral("^[a-z]{2,}:"), QRegularExpression::CaseInsensitiveOption);
   if (filename_or_url.contains(regex_url_schema)) {
     QUrl url(filename_or_url);
-    song->set_source(Song::SourceFromURL(url));
-    if (song->source() == Song::Source::LocalFile) {
+    song.set_source(Song::SourceFromURL(url));
+    if (song.source() == Song::Source::LocalFile) {
       filename = url.toLocalFile();
     }
-    else if (song->is_stream()) {
+    else if (song.is_stream()) {
       url = QUrl::fromUserInput(filename_or_url);
       if (url.host() == "open.spotify.com"_L1 && url.path().startsWith("/track/"_L1)) {
-        song->set_source(Song::Source::Spotify);
+        song.set_source(Song::Source::Spotify);
         url.setScheme("spotify"_L1);
         url.setHost(QString());
         url.setPath(url.path().remove(0, 1).replace(u'/', u':'));
       }
-      song->set_url(url);
-      song->set_filetype(Song::FileType::Stream);
-      song->set_valid(true);
+      song.set_url(url);
+      song.set_filetype(Song::FileType::Stream);
+      song.set_valid(true);
       return;
     }
     else {
@@ -107,7 +107,7 @@ void ParserBase::LoadSong(const QString &filename_or_url, const qint64 beginning
     }
     // If it was found in the collection then use it, otherwise load metadata from disk.
     if (collection_song.is_valid()) {
-      *song = collection_song;
+      song = collection_song;
       return;
     }
   }
@@ -119,8 +119,8 @@ void ParserBase::LoadSong(const QString &filename_or_url, const qint64 beginning
     return;
   }
 
-  if (tagreader_client_) {
-    const TagReaderResult result = tagreader_client_->ReadFileBlocking(filename, song);
+  if (tagger_client_) {
+    const TaggerResult result = tagger_client_->ReadFileBlocking(filename, song);
     if (!result.success()) {
       qLog(Error) << "Could not read file" << filename << result.error_string();
       Q_EMIT Error(tr("Could not read file %1: %2").arg(filename, result.error_string()));
@@ -132,9 +132,28 @@ void ParserBase::LoadSong(const QString &filename_or_url, const qint64 beginning
 Song ParserBase::LoadSong(const QString &filename_or_url, const qint64 beginning, const int track, const QDir &dir, const bool collection_lookup) const {
 
   Song song(Song::Source::LocalFile);
-  LoadSong(filename_or_url, beginning, track, dir, &song, collection_lookup);
+  LoadSong(filename_or_url, beginning, track, dir, song, collection_lookup);
 
   return song;
+
+}
+
+bool ParserBase::HasLineBreak(const QString &text) {
+
+  return text.contains(u'\n') || text.contains(u'\r');
+
+}
+
+QString ParserBase::WithoutLineBreaks(const QString &text) {
+
+  if (!HasLineBreak(text)) return text;
+
+  QString single_line = text;
+  single_line.replace("\r\n"_L1, " "_L1);
+  single_line.replace(u'\r', u' ');
+  single_line.replace(u'\n', u' ');
+
+  return single_line;
 
 }
 

@@ -38,7 +38,7 @@
 #include "includes/shared_ptr.h"
 #include "playlistparsers/cueparser.h"
 #include "playlistparsers/parserbase.h"
-#include "tagreader/tagreaderclient.h"
+#include "tagger/taggerclient.h"
 
 using namespace Qt::Literals::StringLiterals;
 
@@ -49,26 +49,26 @@ namespace {
 class CueParserTest : public ::testing::Test {
  protected:
   ~CueParserTest() override {
-    tagreader_client_thread_->exit();
-    tagreader_client_thread_->wait(5000);
-    tagreader_client_->deleteLater();
-    tagreader_client_thread_->deleteLater();
+    tagger_client_thread_->exit();
+    tagger_client_thread_->wait(5000);
+    tagger_client_->deleteLater();
+    tagger_client_thread_->deleteLater();
   }
 
   void SetUp() override {
-    tagreader_client_ = new TagReaderClient();
-    tagreader_client_thread_ = new QThread();
-    tagreader_client_->moveToThread(tagreader_client_thread_);
-    tagreader_client_thread_->start();
+    tagger_client_ = new TaggerClient();
+    tagger_client_thread_ = new QThread();
+    tagger_client_->moveToThread(tagger_client_thread_);
+    tagger_client_thread_->start();
   }
 
-  // The shared_ptr uses a no-op deleter because tagreader_client_ lifetime is managed by the fixture (deleteLater in the destructor).
+  // The shared_ptr uses a no-op deleter because tagger_client_ lifetime is managed by the fixture (deleteLater in the destructor).
   CueParser MakeParser() const {
-    return CueParser(SharedPtr<TagReaderClient>(tagreader_client_, [](TagReaderClient *tagreader_client) { Q_UNUSED(tagreader_client) }), nullptr);
+    return CueParser(SharedPtr<TaggerClient>(tagger_client_, [](TaggerClient *tagger_client) { Q_UNUSED(tagger_client) }), nullptr);
   }
 
-  QThread *tagreader_client_thread_ = nullptr;
-  TagReaderClient *tagreader_client_ = nullptr;
+  QThread *tagger_client_thread_ = nullptr;
+  TaggerClient *tagger_client_ = nullptr;
 };
 
 // Regression test: a REM comment without a value in the header must not end the header, the album metadata after it used to be lost.
@@ -516,6 +516,100 @@ TEST_F(CueParserTest, TrackWithoutFileIsSkipped) {
   const ParserBase::LoadResult result = parser.Load(&buffer, audio_info.dir().filePath(u"album.cue"_s), audio_info.dir(), false);
 
   EXPECT_TRUE(result.songs.isEmpty());
+
+}
+
+// Regression test: a FILE line without tracks after the last track, followed by another line, like an empty line or a comment, used to drop all the tracks.
+TEST_F(CueParserTest, TrailingFileWithoutTracksKeepsTracks) {
+
+  TemporaryResource audio(u":/audio/strawberry.flac"_s);
+  const QFileInfo audio_info(audio.fileName());
+  ASSERT_TRUE(audio_info.exists());
+  CueParser parser = MakeParser();
+
+  const QList<QByteArray> trailing_lines_list = QList<QByteArray>() << "FILE \"other.flac\" WAVE\n\n" << "FILE \"other.flac\" WAVE\nREM COMMENT \"No tracks\"\n" << "FILE \"other.flac\" WAVE\nFILE \"another.flac\" WAVE\n";
+  for (const QByteArray &trailing_lines : trailing_lines_list) {
+    QByteArray cue;
+    cue += "TITLE \"Album\"\n";
+    cue += "FILE \"" + audio_info.fileName().toUtf8() + "\" WAVE\n";
+    cue += "  TRACK 01 AUDIO\n";
+    cue += "    TITLE \"First\"\n";
+    cue += "    INDEX 01 00:00:00\n";
+    cue += "  TRACK 02 AUDIO\n";
+    cue += "    TITLE \"Second\"\n";
+    cue += "    INDEX 01 00:01:00\n";
+    cue += trailing_lines;
+
+    QBuffer buffer(&cue);
+    ASSERT_TRUE(buffer.open(QIODevice::ReadOnly));
+    const ParserBase::LoadResult result = parser.Load(&buffer, audio_info.dir().filePath(u"album.cue"_s), audio_info.dir(), false);
+    ASSERT_EQ(2, result.songs.size()) << trailing_lines.toStdString();
+    EXPECT_EQ(u"First"_s, result.songs.at(0).title());
+    EXPECT_EQ(u"Second"_s, result.songs.at(1).title());
+    EXPECT_EQ(QUrl::fromLocalFile(audio_info.absoluteFilePath()), result.songs.at(1).url());
+
+    buffer.seek(0);
+    EXPECT_EQ(QStringList() << QDir::cleanPath(audio_info.absoluteFilePath()), parser.MediaFiles(&buffer, audio_info.dir())) << trailing_lines.toStdString();
+  }
+
+}
+
+// Regression test: the track number was the position of the track in the songs, the tracks of a data file are not added, so the tracks of a mixed mode CD, which starts with a data track, were numbered one too low.
+TEST_F(CueParserTest, TrackNumberIsNumberOfTrackLine) {
+
+  TemporaryResource audio(u":/audio/strawberry.flac"_s);
+  const QFileInfo audio_info(audio.fileName());
+  ASSERT_TRUE(audio_info.exists());
+
+  QByteArray cue;
+  cue += "FILE \"data.bin\" BINARY\n";
+  cue += "  TRACK 01 MODE1/2352\n";
+  cue += "    INDEX 01 00:00:00\n";
+  cue += "FILE \"" + audio_info.fileName().toUtf8() + "\" WAVE\n";
+  cue += "  TRACK 02 AUDIO\n";
+  cue += "    TITLE \"First\"\n";
+  cue += "    INDEX 01 00:00:00\n";
+  cue += "  TRACK 03 AUDIO\n";
+  cue += "    TITLE \"Second\"\n";
+  cue += "    INDEX 01 00:00:30\n";
+
+  QBuffer buffer(&cue);
+  ASSERT_TRUE(buffer.open(QIODevice::ReadOnly));
+
+  CueParser parser = MakeParser();
+  const ParserBase::LoadResult result = parser.Load(&buffer, audio_info.dir().filePath(u"album.cue"_s), audio_info.dir(), false);
+
+  ASSERT_EQ(2, result.songs.size());
+  EXPECT_EQ(u"First"_s, result.songs[0].title());
+  EXPECT_EQ(2, result.songs[0].track());
+  EXPECT_EQ(u"Second"_s, result.songs[1].title());
+  EXPECT_EQ(3, result.songs[1].track());
+
+}
+
+// A TRACK line without a valid number gets the position of the track.
+TEST_F(CueParserTest, TrackWithoutValidNumberGetsPosition) {
+
+  TemporaryResource audio(u":/audio/strawberry.flac"_s);
+  const QFileInfo audio_info(audio.fileName());
+  ASSERT_TRUE(audio_info.exists());
+
+  QByteArray cue;
+  cue += "FILE \"" + audio_info.fileName().toUtf8() + "\" WAVE\n";
+  cue += "  TRACK 01 AUDIO\n";
+  cue += "    INDEX 01 00:00:00\n";
+  cue += "  TRACK XX AUDIO\n";
+  cue += "    INDEX 01 00:00:30\n";
+
+  QBuffer buffer(&cue);
+  ASSERT_TRUE(buffer.open(QIODevice::ReadOnly));
+
+  CueParser parser = MakeParser();
+  const ParserBase::LoadResult result = parser.Load(&buffer, audio_info.dir().filePath(u"album.cue"_s), audio_info.dir(), false);
+
+  ASSERT_EQ(2, result.songs.size());
+  EXPECT_EQ(1, result.songs[0].track());
+  EXPECT_EQ(2, result.songs[1].track());
 
 }
 

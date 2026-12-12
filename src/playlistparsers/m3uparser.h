@@ -39,14 +39,14 @@
 #include "parserbase.h"
 
 class QIODevice;
-class TagReaderClient;
+class TaggerClient;
 class CollectionBackendInterface;
 
 class M3UParser : public ParserBase {
   Q_OBJECT
 
  public:
-  explicit M3UParser(const SharedPtr<TagReaderClient> tagreader_client, const SharedPtr<CollectionBackendInterface> collection_backend, QObject *parent = nullptr);
+  explicit M3UParser(const SharedPtr<TaggerClient> tagger_client, const SharedPtr<CollectionBackendInterface> collection_backend, QObject *parent = nullptr);
 
   QString name() const override { return QStringLiteral("M3U"); }
   QStringList file_extensions() const override { return QStringList() << QStringLiteral("m3u") << QStringLiteral("m3u8"); }
@@ -76,7 +76,7 @@ class M3UParser : public ParserBase {
     int track;
   };
 
-  static bool ParseMetadata(const QString &line, Metadata *metadata);
+  static bool ParseMetadata(const QString &line, Metadata &metadata);
   // The track info of #EXTINF, which ParseMetadata() reads back as the same artist and title.
   static QString ExtInfTrackInfo(const QString &artist, const QString &title);
 

@@ -36,6 +36,7 @@
 #include <QAction>
 #include <QActionGroup>
 #include <QPixmap>
+#include <QSizeF>
 #include <QPixmapCache>
 #include <QLayout>
 #include <QContextMenuEvent>
@@ -147,8 +148,17 @@ void FancyTabWidget::ReloadSettings() {
   iconsize_largesidebar_ = s.value(AppearanceSettings::kIconSizeTabbarLargeMode, IconSize_LargeSidebar).toInt();
   s.endGroup();
 
+  UpdateIconSize();
+
+  update();
+  TabBarUpdateGeometry();
+
+}
+
+void FancyTabWidget::UpdateIconSize() {
+
 #ifndef Q_OS_MACOS
-  if (mode() == Mode::LargeSidebar) {
+  if (mode_ == Mode::LargeSidebar || mode_ == Mode::IconsSidebar) {
     setIconSize(QSize(iconsize_largesidebar_, iconsize_largesidebar_));
   }
   else {
@@ -156,12 +166,23 @@ void FancyTabWidget::ReloadSettings() {
   }
 #endif
 
-  update();
-  TabBarUpdateGeometry();
-
 }
 
-void FancyTabWidget::SetMode(const Mode mode) {
+void FancyTabWidget::SetMode(Mode mode) {
+
+  switch (mode) {
+    case Mode::LargeSidebar:
+    case Mode::SmallSidebar:
+    case Mode::Tabs:
+    case Mode::IconOnlyTabs:
+    case Mode::PlainSidebar:
+    case Mode::IconsSidebar:
+      break;
+    case Mode::None:
+    default:
+      mode = Mode::LargeSidebar;
+      break;
+  }
 
   const Mode previous_mode = mode_;
 
@@ -174,14 +195,7 @@ void FancyTabWidget::SetMode(const Mode mode) {
     setTabPosition(QTabWidget::West);
   }
 
-#ifndef Q_OS_MACOS
-  if (mode_ == Mode::LargeSidebar || mode_ == Mode::IconsSidebar) {
-    setIconSize(QSize(iconsize_largesidebar_, iconsize_largesidebar_));
-  }
-  else {
-    setIconSize(QSize(iconsize_smallsidebar_, iconsize_smallsidebar_));
-  }
-#endif
+  UpdateIconSize();
 
   if ((previous_mode == Mode::IconOnlyTabs || previous_mode == Mode::IconsSidebar) && (mode != Mode::IconOnlyTabs && mode != Mode::IconsSidebar)) {
     for (int i = 0; i < count(); ++i) {
@@ -255,11 +269,20 @@ bool FancyTabWidget::DisableTab(QWidget *widget_view) {
 
 }
 
-void FancyTabWidget::AddSpacer() {
+bool FancyTabWidget::RemoveTab(QWidget *widget_view) {
 
-  QWidget *spacer = new QWidget(this);
-  const int idx = insertTab(count(), spacer, QIcon(), QString());
-  setTabEnabled(idx, false);
+  if (!tabs_.contains(widget_view)) return false;
+  FancyTabData *tab = tabs_.take(widget_view);
+
+  const int idx = QTabWidget::indexOf(tab->page());
+  if (idx >= 0) removeTab(idx);
+
+  // The page owns the widget, so it's taken out of it before the page is deleted.
+  widget_view->setParent(nullptr);
+  delete tab->page();
+  delete tab;
+
+  return true;
 
 }
 
@@ -317,12 +340,15 @@ void FancyTabWidget::paintEvent(QPaintEvent *pe) {
   backgroundRect.setWidth(tabBar()->width());
 
   // The shadow and the border are derived from the base color of StyleHelper, which changes with the palette, also with a custom background color.
-  QString key = QString::asprintf("mh_vertical %d %d %d %d %d %d", backgroundRect.width(), backgroundRect.height(), bg_color_.rgb(), StyleHelper::baseColor().rgb(), (bg_gradient_ ? 1 : 0), (background_pixmap_.isNull() ? 0 : 1));
+  // The pixmap has device pixels, so it's drawn again for another device pixel ratio, like when the window was moved to another screen.
+  const qreal device_pixel_ratio = devicePixelRatioF();
+  QString key = QString::asprintf("mh_vertical %d %d %d %d %d %d %f", backgroundRect.width(), backgroundRect.height(), bg_color_.rgb(), StyleHelper::baseColor().rgb(), (bg_gradient_ ? 1 : 0), (background_pixmap_.isNull() ? 0 : 1), device_pixel_ratio);
 
   QPixmap pixmap;
   if (!QPixmapCache::find(key, &pixmap)) {
 
-    pixmap = QPixmap(backgroundRect.size());
+    pixmap = QPixmap((QSizeF(backgroundRect.size()) * device_pixel_ratio).toSize());
+    pixmap.setDevicePixelRatio(device_pixel_ratio);
     QPainter p(&pixmap);
     p.fillRect(backgroundRect, bg_color_);
 
@@ -336,13 +362,6 @@ void FancyTabWidget::paintEvent(QPaintEvent *pe) {
       grad.setColorAt(0, bg_color_.lighter(117));
       grad.setColorAt(1, shadow.darker(109));
       p.fillRect(rect, grad);
-
-      QColor light(255, 255, 255, 80);
-      p.setPen(light);
-      p.drawLine(rect.topRight() - QPoint(1, 0), rect.bottomRight() - QPoint(1, 0));
-      QColor dark(0, 0, 0, 90);
-      p.setPen(dark);
-      p.drawLine(rect.topLeft(), rect.bottomLeft());
 
     }
 
@@ -401,7 +420,8 @@ void FancyTabWidget::addMenuItem(QActionGroup *group, const QString &text, Mode 
 
 void FancyTabWidget::contextMenuEvent(QContextMenuEvent *e) {
 
-  if (!QRect(mapToGlobal(pos()), tabBar()->size()).contains(e->globalPos())) {
+  // The menu is only shown for the tab bar, the position of the tab bar is in the coordinates of this widget, like the position of the event.
+  if (!tabBar()->geometry().contains(e->pos())) {
     QTabWidget::contextMenuEvent(e);
     return;
   }

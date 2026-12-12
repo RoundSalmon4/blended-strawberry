@@ -21,7 +21,9 @@
 
 #include <functional>
 
+#include <QCoreApplication>
 #include <QObject>
+#include <QEvent>
 #include <QThread>
 #include <QEventLoop>
 #include <QTimer>
@@ -31,14 +33,15 @@
 #include <QFile>
 #include <QTemporaryDir>
 #include <QFileInfo>
+#include <QDateTime>
 #include <QThreadPool>
 
 #include "includes/shared_ptr.h"
 #include "core/song.h"
 #include "core/database.h"
 #include "core/taskmanager.h"
-#include "tagreader/tagreaderclient.h"
-#include "tagreader/tagreadertaglib.h"
+#include "tagger/taggerclient.h"
+#include "tagger/taggertaglib.h"
 #include "covermanager/albumcoverloader.h"
 #include "collection/collectionmanager.h"
 #include "collection/collectionbackend.h"
@@ -62,16 +65,16 @@ class CollectionManagerTest : public ::testing::Test {
     database_ = make_shared<Database>(nullptr, nullptr, temp_dir_.filePath(u"strawberry.db"_s));
     task_manager_ = make_shared<TaskManager>();
 
-    // The tagreader runs in its own thread like in the application, and is deleted after the thread is stopped.
-    tagreader_client_thread_ = new QThread();
-    TagReaderClient *tagreader_client = new TagReaderClient();
-    tagreader_client->moveToThread(tagreader_client_thread_);
-    tagreader_client_thread_->start();
-    tagreader_client_ = SharedPtr<TagReaderClient>(tagreader_client, [](TagReaderClient *client) { Q_UNUSED(client) });
-    tagreader_client_raw_ = tagreader_client;
+    // The tagger runs in its own thread like in the application, and is deleted after the thread is stopped.
+    tagger_client_thread_ = new QThread();
+    TaggerClient *tagger_client = new TaggerClient();
+    tagger_client->moveToThread(tagger_client_thread_);
+    tagger_client_thread_->start();
+    tagger_client_ = SharedPtr<TaggerClient>(tagger_client, [](TaggerClient *client) { Q_UNUSED(client) });
+    tagger_client_raw_ = tagger_client;
 
-    albumcover_loader_ = make_shared<AlbumCoverLoader>(tagreader_client_);
-    collection_manager_ = new CollectionManager(database_, task_manager_, tagreader_client_, albumcover_loader_);
+    albumcover_loader_ = make_shared<AlbumCoverLoader>(tagger_client_);
+    collection_manager_ = new CollectionManager(database_, task_manager_, tagger_client_, albumcover_loader_);
     collection_manager_->Init();
 
   }
@@ -79,22 +82,26 @@ class CollectionManagerTest : public ::testing::Test {
   void TearDown() override {
 
     delete collection_manager_;
+    // The collection model loads the songs in the global thread pool, the load keeps the backend and the database, and could otherwise still run after the QCoreApplication was destroyed when the process exits.
+    QThreadPool::globalInstance()->waitForDone();
+    // The collection watcher is deleted later, and keeps the backend and the database, so delete it before the database is closed.
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
     albumcover_loader_.reset();
-    tagreader_client_thread_->exit();
-    tagreader_client_thread_->wait(5000);
-    delete tagreader_client_raw_;
-    delete tagreader_client_thread_;
-    tagreader_client_.reset();
+    tagger_client_thread_->exit();
+    tagger_client_thread_->wait(5000);
+    delete tagger_client_raw_;
+    delete tagger_client_thread_;
+    tagger_client_.reset();
     database_->Close();
     database_.reset();
 
   }
 
-  // Exits the collection and then the tagreader, in the same order as the application.
+  // Exits the collection and then the tagger, in the same order as the application.
   bool Exit() {
 
     if (!WaitForSignal([this]() { collection_manager_->Exit(); }, collection_manager_, &CollectionManager::ExitFinished)) return false;
-    return WaitForSignal([this]() { tagreader_client_->ExitAsync(); }, tagreader_client_raw_, &TagReaderClient::ExitFinished);
+    return WaitForSignal([this]() { tagger_client_->ExitAsync(); }, tagger_client_raw_, &TaggerClient::ExitFinished);
 
   }
 
@@ -117,9 +124,9 @@ class CollectionManagerTest : public ::testing::Test {
   QTemporaryDir temp_dir_;
   SharedPtr<Database> database_;
   SharedPtr<TaskManager> task_manager_;
-  QThread *tagreader_client_thread_ = nullptr;
-  TagReaderClient *tagreader_client_raw_ = nullptr;
-  SharedPtr<TagReaderClient> tagreader_client_;
+  QThread *tagger_client_thread_ = nullptr;
+  TaggerClient *tagger_client_raw_ = nullptr;
+  SharedPtr<TaggerClient> tagger_client_;
   SharedPtr<AlbumCoverLoader> albumcover_loader_;
   CollectionManager *collection_manager_ = nullptr;
 
@@ -152,7 +159,7 @@ TEST_F(CollectionManagerTest, ExitSavesDeferredPlaycountAndRating) {
   ASSERT_TRUE(Exit());
 
   Song saved_song;
-  ASSERT_TRUE(TagReaderTagLib().ReadFile(r.fileName(), &saved_song).success());
+  ASSERT_TRUE(TaggerTagLib().ReadFile(r.fileName(), saved_song).success());
   EXPECT_EQ(7U, saved_song.playcount());
   EXPECT_FLOAT_EQ(0.8F, saved_song.rating());
 
@@ -188,7 +195,7 @@ TEST_F(CollectionManagerTest, ExitSavesDeferredLyrics) {
   ASSERT_TRUE(Exit());
 
   Song saved_song;
-  ASSERT_TRUE(TagReaderTagLib().ReadFile(filename, &saved_song).success());
+  ASSERT_TRUE(TaggerTagLib().ReadFile(filename, saved_song).success());
   EXPECT_EQ(u"Deferred lyrics"_s, saved_song.lyrics());
 
 }
@@ -220,7 +227,7 @@ TEST_F(CollectionManagerTest, PlaycountAndRatingOfCueTrackAreNotSavedToFile) {
   ASSERT_TRUE(Exit());
 
   Song saved_song;
-  ASSERT_TRUE(TagReaderTagLib().ReadFile(r.fileName(), &saved_song).success());
+  ASSERT_TRUE(TaggerTagLib().ReadFile(r.fileName(), saved_song).success());
   EXPECT_EQ(0U, saved_song.playcount());
   EXPECT_FLOAT_EQ(-1.0F, saved_song.rating());
 
@@ -239,7 +246,7 @@ TEST_F(CollectionManagerTest, DeferredPlaycountAndRatingOfCueTrackAreNotSavedToF
   ASSERT_TRUE(Exit());
 
   Song saved_song;
-  ASSERT_TRUE(TagReaderTagLib().ReadFile(r.fileName(), &saved_song).success());
+  ASSERT_TRUE(TaggerTagLib().ReadFile(r.fileName(), saved_song).success());
   EXPECT_EQ(0U, saved_song.playcount());
   EXPECT_FLOAT_EQ(-1.0F, saved_song.rating());
 
@@ -284,15 +291,82 @@ TEST_F(CollectionManagerTest, SyncDoesNotSaveCueTracksToFile) {
   QThreadPool::globalInstance()->waitForDone();
 
   Song saved_cue_song;
-  ASSERT_TRUE(TagReaderTagLib().ReadFile(cue_filename, &saved_cue_song).success());
+  ASSERT_TRUE(TaggerTagLib().ReadFile(cue_filename, saved_cue_song).success());
   EXPECT_EQ(0U, saved_cue_song.playcount());
   EXPECT_FLOAT_EQ(-1.0F, saved_cue_song.rating());
 
   // The other songs are still saved.
   Song saved_song;
-  ASSERT_TRUE(TagReaderTagLib().ReadFile(filename, &saved_song).success());
+  ASSERT_TRUE(TaggerTagLib().ReadFile(filename, saved_song).success());
   EXPECT_EQ(5U, saved_song.playcount());
   EXPECT_FLOAT_EQ(0.6F, saved_song.rating());
+
+}
+
+// Regression test: the play count and the rating were saved to every file separately, so every file was written twice each time, also when the file already had them, and a play count of 0 added frames to files which were never played.
+TEST_F(CollectionManagerTest, SyncOnlyWritesFilesWithChangedPlaycountAndRating) {
+
+  SharedPtr<CollectionBackend> backend = collection_manager_->backend();
+  ASSERT_TRUE(QDir().mkpath(temp_dir_.filePath(u"collection"_s)));
+  backend->AddDirectory(temp_dir_.filePath(u"collection"_s));
+  const QString unplayed_filename = temp_dir_.filePath(u"unplayed.mp3"_s);
+  const QString played_filename = temp_dir_.filePath(u"played.mp3"_s);
+  for (const QString &file : {unplayed_filename, played_filename}) {
+    ASSERT_TRUE(QFile::copy(u":/audio/strawberry.mp3"_s, file));
+    ASSERT_TRUE(QFile::setPermissions(file, QFile::ReadOwner | QFile::WriteOwner));
+  }
+
+  SongList songs;
+  Song unplayed_song(Song::Source::Collection);
+  unplayed_song.set_url(QUrl::fromLocalFile(unplayed_filename));
+  unplayed_song.set_title(u"Unplayed"_s);
+  songs << unplayed_song;
+  Song played_song(Song::Source::Collection);
+  played_song.set_url(QUrl::fromLocalFile(played_filename));
+  played_song.set_title(u"Played"_s);
+  played_song.set_playcount(5);
+  played_song.set_rating(0.6F);
+  songs << played_song;
+  for (Song &collection_song : songs) {
+    collection_song.set_filetype(Song::FileType::MPEG);
+    collection_song.set_directory_id(1);
+    collection_song.set_mtime(1);
+    collection_song.set_ctime(1);
+    collection_song.set_filesize(1);
+  }
+  backend->AddOrUpdateSongs(songs);
+  ASSERT_EQ(2, backend->GetAllSongs().count());
+
+  // The modification time is set back, so a write is seen even within the same second.
+  const QDateTime old_time = QDateTime::currentDateTime().addDays(-1);
+  const auto set_old_time = [&old_time](const QString &filename) {
+    QFile file(filename);
+    return file.open(QIODevice::ReadWrite) && file.setFileTime(old_time, QFileDevice::FileModificationTime);
+  };
+  const auto modified = [&old_time](const QString &filename) {
+    return QFileInfo(filename).lastModified() != old_time;
+  };
+  ASSERT_TRUE(set_old_time(unplayed_filename));
+  ASSERT_TRUE(set_old_time(played_filename));
+  ASSERT_FALSE(modified(unplayed_filename));
+
+  collection_manager_->SyncPlaycountAndRatingToFilesAsync();
+  QThreadPool::globalInstance()->waitForDone();
+
+  // The file without a play count and rating is not written, the other file is.
+  EXPECT_FALSE(modified(unplayed_filename));
+  EXPECT_TRUE(modified(played_filename));
+  Song saved_song;
+  ASSERT_TRUE(TaggerTagLib().ReadFile(played_filename, saved_song).success());
+  EXPECT_EQ(5U, saved_song.playcount());
+  EXPECT_FLOAT_EQ(0.6F, saved_song.rating());
+
+  // Saving them again doesn't write the files, they already have them.
+  ASSERT_TRUE(set_old_time(played_filename));
+  collection_manager_->SyncPlaycountAndRatingToFilesAsync();
+  QThreadPool::globalInstance()->waitForDone();
+  EXPECT_FALSE(modified(unplayed_filename));
+  EXPECT_FALSE(modified(played_filename));
 
 }
 
@@ -306,7 +380,7 @@ TEST_F(CollectionManagerTest, LyricsOfCueTrackAreNotSavedToFile) {
   ASSERT_TRUE(QFile::copy(u":/audio/strawberry.mp3"_s, filename));
   ASSERT_TRUE(QFile::setPermissions(filename, QFile::ReadOwner | QFile::WriteOwner));
   Song original_song;
-  ASSERT_TRUE(TagReaderTagLib().ReadFile(filename, &original_song).success());
+  ASSERT_TRUE(TaggerTagLib().ReadFile(filename, original_song).success());
 
   Song song = CueTrack(filename, 2);
   song.set_directory_id(1);
@@ -325,7 +399,7 @@ TEST_F(CollectionManagerTest, LyricsOfCueTrackAreNotSavedToFile) {
   ASSERT_TRUE(Exit());
 
   Song saved_song;
-  ASSERT_TRUE(TagReaderTagLib().ReadFile(filename, &saved_song).success());
+  ASSERT_TRUE(TaggerTagLib().ReadFile(filename, saved_song).success());
   EXPECT_EQ(original_song.lyrics(), saved_song.lyrics());
   // The lyrics are still saved to the database.
   EXPECT_EQ(u"Lyrics"_s, backend->GetSongById(song.id()).lyrics());

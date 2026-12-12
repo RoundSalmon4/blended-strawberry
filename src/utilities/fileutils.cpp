@@ -18,19 +18,24 @@
  *
  */
 
+#include <algorithm>
+
 #include <QtGlobal>
 
 #include <memory>
+#include <optional>
+#include <vector>
+#include <utility>
+#include <cerrno>
+#include <cstring>
 
 #ifdef Q_OS_UNIX
 #  include <unistd.h>
-#  include <cstring>
 #  include <sys/stat.h>
 #endif
 
 #ifdef Q_OS_WIN32
 #  include <io.h>
-#  include <cstring>
 #  include <windows.h>
 #endif
 
@@ -39,9 +44,12 @@
 #include <QIODevice>
 #include <QDir>
 #include <QFile>
+#include <QCryptographicHash>
 #include <QFileInfo>
 #include <QFileInfoList>
+#include <QStringList>
 #include <QDateTime>
+#include <QTimeZone>
 
 #include "core/logging.h"
 #include "includes/scoped_ptr.h"
@@ -55,14 +63,18 @@ using std::unique_ptr;
 QByteArray ReadDataFromFile(const QString &filename) {
 
   QFile file(filename);
-  QByteArray data;
-  if (file.open(QIODevice::ReadOnly)) {
-    data = file.readAll();
-    file.close();
-  }
-  else {
+  if (!file.open(QIODevice::ReadOnly)) {
     qLog(Error) << "Failed to open file" << filename << "for reading:" << file.errorString();
+    return QByteArray();
   }
+
+  QByteArray data = file.readAll();
+  // When reading fails after some of the file is read, readAll() returns that part, and the error is only set when reading fails at the start, so it's also checked that the whole file is read.
+  if (file.error() != QFileDevice::NoError || !file.atEnd()) {
+    qLog(Error) << "Failed to read file" << filename << ":" << file.errorString();
+    return QByteArray();
+  }
+
   return data;
 
 }
@@ -136,6 +148,16 @@ bool CopyRecursive(const QString &source, const QString &destination) {
 
 namespace {
 
+// Files are copied and compared in chunks, so large files are not held in memory.
+constexpr qint64 kFileChunkSize = 64 * 1024;
+
+// The permissions for the current user are from what the user can do with the file, not the permissions of the owner.
+QFileDevice::Permissions WithoutUserPermissions(const QFileDevice::Permissions permissions) {
+
+  return permissions & ~QFileDevice::Permissions(QFileDevice::ReadUser | QFileDevice::WriteUser | QFileDevice::ExeUser);
+
+}
+
 bool IsLink(const QFileInfo &fileinfo) {
   return fileinfo.isSymLink() || fileinfo.isJunction();
 }
@@ -145,7 +167,40 @@ bool RemoveLink(const QString &path) {
   return QFile::remove(path) || QDir().rmdir(path);
 }
 
+// Removes the file, also when it's read-only, which can't be removed on Windows without making it writable, returns true when the file is gone.
+bool RemoveFileAlsoReadOnly(const QString &filename) {
+
+  // A link to a file which doesn't exist is still there, although it doesn't exist as a file.
+  const auto entry_exists = [&filename]() {
+    const QFileInfo fileinfo(filename);
+    return fileinfo.exists() || fileinfo.isSymLink();
+  };
+
+  if (QFile::remove(filename) || !entry_exists()) return true;
+
+#ifdef Q_OS_WIN
+  // Only on Windows a read-only file can't be removed, on Unix removing a file doesn't depend on its permissions, and setting them would change the file a link links to.
+  QFile::setPermissions(filename, QFile::permissions(filename) | QFileDevice::WriteOwner);
+
+  return QFile::remove(filename) || !entry_exists();
+#else
+  return false;
+#endif
+
+}
+
 #ifdef Q_OS_WIN32
+// A file ID of all zeros or all ones is not a valid file ID, so it doesn't identify the file.
+bool IsValidFileId(const FILE_ID_128 &file_id) {
+
+  FILE_ID_128 zero_file_id {};
+  FILE_ID_128 invalid_file_id {};
+  std::memset(invalid_file_id.Identifier, 0xFF, sizeof(invalid_file_id.Identifier));
+
+  return std::memcmp(&file_id, &zero_file_id, sizeof(FILE_ID_128)) != 0 && std::memcmp(&file_id, &invalid_file_id, sizeof(FILE_ID_128)) != 0;
+
+}
+
 enum class DirectoryIdResult {
   NotDirectory,
   Unavailable,
@@ -154,7 +209,7 @@ enum class DirectoryIdResult {
 
 // Gets the volume serial number and the 128-bit file ID of the existing directory, the links in the path are followed.
 // The 64-bit file index is not used, it's not unique on ReFS.
-DirectoryIdResult GetDirectoryId(const QString &directory, FILE_ID_INFO *file_id_info) {
+DirectoryIdResult GetDirectoryId(const QString &directory, FILE_ID_INFO &file_id_info) {
 
   // A shortcut is resolved like Qt does for the file information, CreateFileW() would open the shortcut file itself.
   // The target of a broken shortcut is empty, it can't be opened.
@@ -176,19 +231,75 @@ DirectoryIdResult GetDirectoryId(const QString &directory, FILE_ID_INFO *file_id
     return DirectoryIdResult::NotDirectory;
   }
 
-  const bool success = ::GetFileInformationByHandleEx(handle, FileIdInfo, file_id_info, sizeof(FILE_ID_INFO)) != 0;
+  const bool success = ::GetFileInformationByHandleEx(handle, FileIdInfo, &file_id_info, sizeof(FILE_ID_INFO)) != 0;
   ::CloseHandle(handle);
   if (!success) return DirectoryIdResult::Unavailable;
 
-  // A file ID of all zeros or all ones is not a valid file ID, so it doesn't identify the directory.
-  FILE_ID_128 zero_file_id {};
-  FILE_ID_128 invalid_file_id {};
-  std::memset(invalid_file_id.Identifier, 0xFF, sizeof(invalid_file_id.Identifier));
-  if (std::memcmp(&file_id_info->FileId, &zero_file_id, sizeof(FILE_ID_128)) == 0 || std::memcmp(&file_id_info->FileId, &invalid_file_id, sizeof(FILE_ID_128)) == 0) {
-    return DirectoryIdResult::Unavailable;
-  }
+  if (!IsValidFileId(file_id_info.FileId)) return DirectoryIdResult::Unavailable;
 
   return DirectoryIdResult::Available;
+
+}
+
+enum class FileEntryIdResult {
+  Available,
+  Missing,
+  Unavailable,
+};
+
+// The identity of a directory entry, the file ID on the volume, the number of hard links to the file, and the normalized path of the entry.
+struct FileEntryId {
+  FILE_ID_INFO file_id_info {};
+  DWORD links = 0;
+  QString final_path;
+};
+
+// Gets the identity of the directory entry itself, a link is not followed, like lstat() on Unix.
+// The normalized path has the long names and the case of the entries on the filesystem, also when the path has short 8.3 names.
+FileEntryIdResult GetFileEntryId(const QString &filename, FileEntryId &file_entry_id) {
+
+  // Opened without access, so it doesn't conflict with other handles, the backup semantics flag is needed to open a directory.
+  const HANDLE handle = ::CreateFileW(reinterpret_cast<const wchar_t*>(QDir::toNativeSeparators(filename).utf16()), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (handle == INVALID_HANDLE_VALUE) {
+    const DWORD error = ::GetLastError();
+    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? FileEntryIdResult::Missing : FileEntryIdResult::Unavailable;
+  }
+
+  BY_HANDLE_FILE_INFORMATION file_information {};
+  bool success = ::GetFileInformationByHandle(handle, &file_information) != 0 && ::GetFileInformationByHandleEx(handle, FileIdInfo, &file_entry_id.file_id_info, sizeof(FILE_ID_INFO)) != 0;
+  if (success) {
+    file_entry_id.links = file_information.nNumberOfLinks;
+    const DWORD length = ::GetFinalPathNameByHandleW(handle, nullptr, 0, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (length > 0) {
+      std::vector<wchar_t> buffer(length);
+      const DWORD final_length = ::GetFinalPathNameByHandleW(handle, buffer.data(), length, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+      if (final_length > 0 && final_length < length) {
+        file_entry_id.final_path = QString::fromWCharArray(buffer.data(), static_cast<qsizetype>(final_length));
+      }
+    }
+  }
+  ::CloseHandle(handle);
+  if (!success) return FileEntryIdResult::Unavailable;
+
+  if (!IsValidFileId(file_entry_id.file_id_info.FileId)) return FileEntryIdResult::Unavailable;
+
+  return FileEntryIdResult::Available;
+
+}
+
+// Returns the path with the short 8.3 names replaced by the long names, or the path as it is when it can't be converted, for example when the file doesn't exist.
+QString LongPathName(const QString &filename) {
+
+  const QString native_filename = QDir::toNativeSeparators(QFileInfo(filename).absoluteFilePath());
+  const wchar_t *path = reinterpret_cast<const wchar_t*>(native_filename.utf16());
+  const DWORD length = ::GetLongPathNameW(path, nullptr, 0);
+  if (length == 0) return filename;
+
+  std::vector<wchar_t> buffer(length);
+  const DWORD long_length = ::GetLongPathNameW(path, buffer.data(), length);
+  if (long_length == 0 || long_length >= length) return filename;
+
+  return QDir::fromNativeSeparators(QString::fromWCharArray(buffer.data(), static_cast<qsizetype>(long_length)));
 
 }
 #endif
@@ -199,17 +310,15 @@ bool IsSameDirectory(const QString &directory1, const QString &directory2) {
 
 #ifdef Q_OS_UNIX
   // Compare the directories by their device and inode, the case of their paths can differ on case-insensitive filesystems, and only differing case can be different directories on case-sensitive filesystems.
-  struct stat stat1 {};
-  struct stat stat2 {};
-  if (::stat(QFile::encodeName(directory1).constData(), &stat1) != 0 || ::stat(QFile::encodeName(directory2).constData(), &stat2) != 0) return false;
-  return S_ISDIR(stat1.st_mode) && stat1.st_dev == stat2.st_dev && stat1.st_ino == stat2.st_ino;
+  const QByteArray directory_key1 = DirectoryKey(directory1);
+  return !directory_key1.isEmpty() && directory_key1 == DirectoryKey(directory2);
 #else
 #  ifdef Q_OS_WIN32
   // Compare the directories by their volume serial number and file ID, the canonical paths keep the case of the paths and link targets, not the case of the directories on the filesystem.
   FILE_ID_INFO file_id_info1 {};
   FILE_ID_INFO file_id_info2 {};
-  const DirectoryIdResult result1 = GetDirectoryId(directory1, &file_id_info1);
-  const DirectoryIdResult result2 = GetDirectoryId(directory2, &file_id_info2);
+  const DirectoryIdResult result1 = GetDirectoryId(directory1, file_id_info1);
+  const DirectoryIdResult result2 = GetDirectoryId(directory2, file_id_info2);
   if (result1 == DirectoryIdResult::NotDirectory || result2 == DirectoryIdResult::NotDirectory) return false;
   if (result1 == DirectoryIdResult::Available && result2 == DirectoryIdResult::Available) {
     return file_id_info1.VolumeSerialNumber == file_id_info2.VolumeSerialNumber && std::memcmp(&file_id_info1.FileId, &file_id_info2.FileId, sizeof(FILE_ID_128)) == 0;
@@ -223,16 +332,43 @@ bool IsSameDirectory(const QString &directory1, const QString &directory2) {
 
 }
 
+QByteArray DirectoryKey(const QString &directory) {
+
+#ifdef Q_OS_UNIX
+  struct stat directory_stat {};
+  if (::stat(QFile::encodeName(directory).constData(), &directory_stat) != 0 || !S_ISDIR(directory_stat.st_mode)) return QByteArray();
+  return QByteArray::number(static_cast<qulonglong>(directory_stat.st_dev)) + ':' + QByteArray::number(static_cast<qulonglong>(directory_stat.st_ino));
+#else
+#  ifdef Q_OS_WIN32
+  FILE_ID_INFO file_id_info {};
+  if (GetDirectoryId(directory, file_id_info) == DirectoryIdResult::Available) {
+    return QByteArray::number(static_cast<qulonglong>(file_id_info.VolumeSerialNumber)) + ':' + QByteArray(reinterpret_cast<const char*>(file_id_info.FileId.Identifier), static_cast<qsizetype>(sizeof(file_id_info.FileId.Identifier))).toHex();
+  }
+#  else
+  Q_UNUSED(directory)
+#  endif
+  return QByteArray();
+#endif
+
+}
+
 bool PathIsInsideDirectory(const QString &path, const QString &directory) {
 
   // The path is resolved, so a link inside the directory to a directory outside it is not inside it, and a link outside the directory to a directory inside it is.
   // Then its parent directories are compared with the directory.
   const QString canonical_path = QFileInfo(path).canonicalFilePath();
-  if (canonical_path.isEmpty() || !QFileInfo(directory).isDir()) return false;
+  if (canonical_path.isEmpty()) return false;
+
+  // The key of the directory is only got once, comparing each parent directory with IsSameDirectory() got the identity of the directory again for each of them.
+  const QByteArray directory_key = DirectoryKey(directory);
+  if (directory_key.isEmpty() && !QFileInfo(directory).isDir()) return false;
 
   QDir parent_dir(canonical_path);
   while (parent_dir.cdUp()) {
-    if (IsSameDirectory(parent_dir.absolutePath(), directory)) return true;
+    const QString parent_path = parent_dir.absolutePath();
+    // Without a key, like on Windows when the filesystem has no file IDs, the directories are compared with IsSameDirectory(), which compares their canonical paths then.
+    const QByteArray parent_key = directory_key.isEmpty() ? QByteArray() : DirectoryKey(parent_path);
+    if (parent_key.isEmpty() ? IsSameDirectory(parent_path, directory) : parent_key == directory_key) return true;
   }
 
   return false;
@@ -259,7 +395,8 @@ bool RemoveRecursive(const QString &path) {
       success = RemoveRecursive(child_path);
     }
     else {
-      success = QFile::remove(child_path);
+      // Read-only files are removed too, otherwise on Windows the directory would be left with only some of its files removed.
+      success = RemoveFileAlsoReadOnly(child_path);
     }
     if (!success) {
       return false;
@@ -270,8 +407,29 @@ bool RemoveRecursive(const QString &path) {
 
 }
 
-// Whether the path is on a GVFS FUSE mount (GNOME's virtual filesystem, e.g. /run/user/<uid>/gvfs/... or the older ~/.gvfs/...).
-// Those mounts expose backends such as sftp, smb and mtp that do not support random, in-place writes; the whole file has to be rewritten instead.  Ordinary FUSE filesystems like sshfs do support in-place writes.
+std::optional<QFileDevice::Permissions> FilePermissions(const QString &filename) {
+
+  // QFile::permissions() returns no permissions when the file can't be read, so whether it exists is checked after reading them, then a file which is removed in between is not given as having no permissions.
+  const QFileInfo fileinfo(filename);
+  const QFileDevice::Permissions permissions = fileinfo.permissions();
+  if (!fileinfo.exists()) return std::nullopt;
+
+  return WithoutUserPermissions(permissions);
+
+}
+
+QFileDevice::Permissions FilePermissions(const QFileDevice &file) {
+
+  return WithoutUserPermissions(file.permissions());
+
+}
+
+bool RemoveTemporaryFile(const QString &filename) {
+
+  return RemoveFileAlsoReadOnly(filename);
+
+}
+
 bool FilenameOnGVFS(const QString &filename) {
 
 #ifdef Q_OS_UNIX
@@ -305,23 +463,9 @@ bool CopyFileContents(const QString &source, const QString &destination) {
 
 bool CopyFileContents(QFile *source_file, QFile *destination_file) {
 
-  const QString source = source_file->fileName();
+  if (!CopyFileData(source_file, destination_file)) return false;
+
   const QString destination = destination_file->fileName();
-
-  constexpr qint64 kChunkSize = 64 * 1024;
-  for (;;) {
-    const QByteArray chunk = source_file->read(kChunkSize);
-    if (chunk.isEmpty()) break;
-    if (destination_file->write(chunk) != chunk.size()) {
-      qLog(Error) << "Failed to write to" << destination << ":" << destination_file->errorString();
-      return false;
-    }
-  }
-
-  if (source_file->error() != QFileDevice::NoError) {
-    qLog(Error) << "Failed to read from" << source << ":" << source_file->errorString();
-    return false;
-  }
 
   // Flush and surface any error from closing (e.g. the remote write failing on commit).
   if (!destination_file->flush()) {
@@ -338,7 +482,9 @@ bool CopyFileContents(QFile *source_file, QFile *destination_file) {
   }
 #ifdef Q_OS_UNIX
   if (fsync(handle) != 0) {
-    qLog(Error) << "Failed to fsync" << destination << "to storage:" << strerror(errno);
+    // errno is saved before logging, which can change it, and qt_error_string() is used, since strerror() isn't thread-safe on all systems, and files are copied on worker threads.
+    const int error = errno;
+    qLog(Error) << "Failed to fsync" << destination << "to storage:" << qt_error_string(error);
     return false;
   }
 #endif
@@ -353,14 +499,171 @@ bool CopyFileContents(QFile *source_file, QFile *destination_file) {
 
 }
 
+bool CopyFileData(QFile *source_file, QFileDevice *destination_file) {
+
+  for (;;) {
+    const QByteArray chunk = source_file->read(kFileChunkSize);
+    if (chunk.isEmpty()) break;
+    if (destination_file->write(chunk) != chunk.size()) {
+      qLog(Error) << "Failed to write to" << destination_file->fileName() << ":" << destination_file->errorString();
+      return false;
+    }
+  }
+
+  // read() returns an empty chunk on errors too, so the source is checked, otherwise a partial copy would be taken as the whole file.
+  if (source_file->error() != QFileDevice::NoError) {
+    qLog(Error) << "Failed to read from" << source_file->fileName() << ":" << source_file->errorString();
+    return false;
+  }
+
+  return true;
+
+}
+
 qint64 FileMtimeMsec(const QString &filename) {
 
   if (filename.isEmpty()) return 0;
 
-  const QFileInfo fileinfo(filename);
-  if (!fileinfo.exists() || !fileinfo.lastModified().isValid()) return 0;
+  return FileMtimeMsec(QFileInfo(filename));
 
-  return fileinfo.lastModified().toMSecsSinceEpoch();
+}
+
+qint64 FileMtimeMsec(const QFileInfo &fileinfo) {
+
+  // The time is only got once, and in UTC when possible, since the milliseconds since the epoch don't depend on the time zone, and converting to local time is slower.
+  // A file which doesn't exist has no valid time.
+#if QT_VERSION >= QT_VERSION_CHECK(6, 6, 0)
+  const QDateTime mtime = fileinfo.lastModified(QTimeZone::UTC);
+#else
+  const QDateTime mtime = fileinfo.lastModified();
+#endif
+
+  return mtime.isValid() ? mtime.toMSecsSinceEpoch() : 0;
+
+}
+
+FileIdentity CompareFiles(const QString &filename1, const QString &filename2) {
+
+#ifdef Q_OS_UNIX
+  // The entries themselves are compared, a symbolic link is another entry than the file it links to.
+  struct stat stat1 {};
+  struct stat stat2 {};
+  // A file which doesn't exist is not the same file as another, with any other error, like no permission for the directory, it's not known.
+  if (::lstat(QFile::encodeName(filename1).constData(), &stat1) != 0 || ::lstat(QFile::encodeName(filename2).constData(), &stat2) != 0) {
+    return errno == ENOENT || errno == ENOTDIR || errno == ENAMETOOLONG ? FileIdentity::Different : FileIdentity::Unknown;
+  }
+  if (stat1.st_dev != stat2.st_dev || stat1.st_ino != stat2.st_ino) return FileIdentity::Different;
+
+  // The same file can still be separate hard links, which are only the same entry when they're in the same directory.
+  // Only the directory of the file itself is compared, since a case-insensitive directory can contain a case-sensitive directory.
+  const QFileInfo fileinfo1(filename1);
+  const QFileInfo fileinfo2(filename2);
+  struct stat dir_stat1 {};
+  struct stat dir_stat2 {};
+  if (::stat(QFile::encodeName(fileinfo1.absolutePath()).constData(), &dir_stat1) != 0 || ::stat(QFile::encodeName(fileinfo2.absolutePath()).constData(), &dir_stat2) != 0) return FileIdentity::Unknown;
+  if (dir_stat1.st_dev != dir_stat2.st_dev || dir_stat1.st_ino != dir_stat2.st_ino) return FileIdentity::Different;
+
+  const QString name1 = fileinfo1.fileName();
+  const QString name2 = fileinfo2.fileName();
+  if (name1 == name2) return FileIdentity::Same;
+
+  // Without hard links, the file has only one entry, so both names are that entry, the directory is only listed for hard links, since that's slow for large directories, especially on network filesystems.
+  if (stat1.st_nlink == 1) return FileIdentity::Same;
+
+  // The file is in the directory, so when it's empty, the directory couldn't be read.
+  const QString dir_path = fileinfo1.absolutePath();
+  const QStringList entries = QDir(dir_path).entryList(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot);
+  if (entries.isEmpty()) return FileIdentity::Unknown;
+
+  // The entries for the file, which are several when there are hard links to it.
+  QStringList file_entries;
+  for (const QString &entry : entries) {
+    struct stat entry_stat {};
+    if (::lstat(QFile::encodeName(dir_path + u'/' + entry).constData(), &entry_stat) == 0 && entry_stat.st_dev == stat1.st_dev && entry_stat.st_ino == stat1.st_ino) {
+      file_entries << entry;
+    }
+  }
+
+  // Returns the entry which the name is, the name itself when it's in the directory, like on a case-sensitive filesystem.
+  // On a case-insensitive filesystem, the name can be in another case than the entry, then it's the only entry for the file, or with hard links, the only one which Qt finds to only differ in case.
+  // Returns an empty string when it can't be found.
+  const auto entry_for_name = [&entries, &file_entries](const QString &name) {
+    if (entries.contains(name)) return name;
+    if (file_entries.count() == 1) return file_entries.first();
+    QStringList same_name_entries;
+    for (const QString &entry : std::as_const(file_entries)) {
+      if (entry.compare(name, Qt::CaseInsensitive) == 0) same_name_entries << entry;
+    }
+    return same_name_entries.count() == 1 ? same_name_entries.first() : QString();
+  };
+  const QString entry1 = entry_for_name(name1);
+  const QString entry2 = entry_for_name(name2);
+  if (entry1.isEmpty() || entry2.isEmpty()) return FileIdentity::Unknown;
+  return entry1 == entry2 ? FileIdentity::Same : FileIdentity::Different;
+#else
+#  ifdef Q_OS_WIN32
+  // QFileInfo treats a short 8.3 path and the long path of the same file as different files, so the files are compared by their volume serial number and file ID.
+  FileEntryId file_entry_id1;
+  FileEntryId file_entry_id2;
+  const FileEntryIdResult result1 = GetFileEntryId(filename1, file_entry_id1);
+  const FileEntryIdResult result2 = GetFileEntryId(filename2, file_entry_id2);
+  if (result1 == FileEntryIdResult::Missing || result2 == FileEntryIdResult::Missing) return FileIdentity::Different;
+  if (result1 == FileEntryIdResult::Available && result2 == FileEntryIdResult::Available) {
+    if (file_entry_id1.file_id_info.VolumeSerialNumber != file_entry_id2.file_id_info.VolumeSerialNumber || std::memcmp(&file_entry_id1.file_id_info.FileId, &file_entry_id2.file_id_info.FileId, sizeof(FILE_ID_128)) != 0) {
+      return FileIdentity::Different;
+    }
+    // Without hard links, the file has only one entry, so both paths are that entry.
+    if (file_entry_id1.links <= 1) return FileIdentity::Same;
+    // Separate hard links to the same file are different entries, they're compared by their normalized paths.
+    if (file_entry_id1.final_path.isEmpty() || file_entry_id2.final_path.isEmpty()) return FileIdentity::Unknown;
+    return file_entry_id1.final_path == file_entry_id2.final_path ? FileIdentity::Same : FileIdentity::Different;
+  }
+  // When the filesystem has no file IDs, or the files can't be opened, the paths are compared by QFileInfo, which compares them case-insensitively.
+  // The short 8.3 names are replaced by the long names first, otherwise a short path to the same file would be another file.
+  return QFileInfo(LongPathName(filename1)) == QFileInfo(LongPathName(filename2)) ? FileIdentity::Same : FileIdentity::Different;
+#  else
+  // QFileInfo compares paths case-insensitively when the filesystem is case-insensitive.
+  return QFileInfo(filename1) == QFileInfo(filename2) ? FileIdentity::Same : FileIdentity::Different;
+#  endif
+#endif
+
+}
+
+bool FilesHaveSameContents(const QString &filename1, const QString &filename2) {
+
+  const qint64 size = QFileInfo(filename1).size();
+  if (size != QFileInfo(filename2).size()) return false;
+
+  QFile file1(filename1);
+  QFile file2(filename2);
+  if (!file1.open(QIODevice::ReadOnly) || !file2.open(QIODevice::ReadOnly)) return false;
+
+  // The files are compared in chunks, and a read which fails or is incomplete is a difference, two failed reads would otherwise be the same empty data.
+  qint64 remaining = size;
+  while (remaining > 0) {
+    const qint64 chunk_size = std::min(kFileChunkSize, remaining);
+    const QByteArray data1 = file1.read(chunk_size);
+    const QByteArray data2 = file2.read(chunk_size);
+    if (data1.size() != chunk_size || data2.size() != chunk_size || data1 != data2) return false;
+    remaining -= chunk_size;
+  }
+
+  // Both files must end after the compared contents, without read errors, a file which has grown since the sizes were compared is not the same.
+  if (!file1.read(1).isEmpty() || !file2.read(1).isEmpty()) return false;
+
+  return file1.error() == QFileDevice::NoError && file2.error() == QFileDevice::NoError;
+
+}
+
+QByteArray FileSha1(const QString &filename) {
+
+  QFile file(filename);
+  if (!file.open(QIODevice::ReadOnly)) return QByteArray();
+
+  QCryptographicHash hash(QCryptographicHash::Sha1);
+  if (!hash.addData(&file) || file.error() != QFileDevice::NoError) return QByteArray();
+
+  return hash.result();
 
 }
 

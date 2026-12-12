@@ -795,10 +795,17 @@ void PlaylistView::RemoveSelected() {
   // Sort the selection, so we remove the items at the *bottom* first, ensuring we don't have to mess around with changing row numbers
   std::sort(selection.begin(), selection.end(), [](const QItemSelectionRange &a, const QItemSelectionRange &b) { return b.bottom() < a.bottom(); });
 
+  // The ranges are removed separately, but undone as one step.
+  int count = 0;
+  for (const QItemSelectionRange &range : std::as_const(selection)) count += range.height();
+  if (playlist_) playlist_->BeginRemoveItemsUndoStep(count);
+
   for (const QItemSelectionRange &range : selection) {
     if (range.top() < last_row) rows_removed += range.height();
     model()->removeRows(range.top(), range.height(), range.parent());
   }
+
+  if (playlist_) playlist_->EndRemoveItemsUndoStep();
 
   int new_row = last_row - rows_removed;
   // Index of the first column for the row to select
@@ -821,13 +828,15 @@ void PlaylistView::RemoveSelected() {
 
 }
 
-QList<int> PlaylistView::GetEditableColumns() {
+QList<int> PlaylistView::GetEditableColumns(const int row) {
 
+  // The columns which can be edited depend on the song of the row, songs like CUE tracks can't be edited at all.
   QList<int> columns;
+  if (row < 0 || row >= model()->rowCount()) return columns;
   QHeaderView *h = header();
   for (int col = 0; col < h->count(); col++) {
     if (h->isSectionHidden(col)) continue;
-    QModelIndex idx = model()->index(0, col);
+    const QModelIndex idx = model()->index(row, col);
     if (idx.flags() & Qt::ItemIsEditable) columns << h->visualIndex(col);
   }
   std::sort(columns.begin(), columns.end());
@@ -837,29 +846,39 @@ QList<int> PlaylistView::GetEditableColumns() {
 
 QModelIndex PlaylistView::NextEditableIndex(const QModelIndex &current) {
 
-  QList<int> columns = GetEditableColumns();
   QHeaderView *h = header();
-  int idx = static_cast<int>(columns.indexOf(h->visualIndex(current.column())));
-
-  if (idx + 1 >= columns.size()) {
-    return model()->index(current.row() + 1, h->logicalIndex(columns.first()));
+  const int current_visual_index = h->visualIndex(current.column());
+  const QList<int> columns = GetEditableColumns(current.row());
+  for (const int visual_index : columns) {
+    if (visual_index > current_visual_index) {
+      return model()->index(current.row(), h->logicalIndex(visual_index));
+    }
   }
 
-  return model()->index(current.row(), h->logicalIndex(columns[idx + 1]));
+  // After the last editable column, editing continues in the first editable column of the next row, when the next row can't be edited, editing ends.
+  const QList<int> next_row_columns = GetEditableColumns(current.row() + 1);
+  if (next_row_columns.isEmpty()) return QModelIndex();
+
+  return model()->index(current.row() + 1, h->logicalIndex(next_row_columns.first()));
 
 }
 
 QModelIndex PlaylistView::PrevEditableIndex(const QModelIndex &current) {
 
-  QList<int> columns = GetEditableColumns();
   QHeaderView *h = header();
-  int idx = static_cast<int>(columns.indexOf(h->visualIndex(current.column())));
-
-  if (idx - 1 < 0) {
-    return model()->index(current.row() - 1, h->logicalIndex(columns.last()));
+  const int current_visual_index = h->visualIndex(current.column());
+  const QList<int> columns = GetEditableColumns(current.row());
+  for (qsizetype i = columns.count() - 1; i >= 0; --i) {
+    if (columns[i] < current_visual_index) {
+      return model()->index(current.row(), h->logicalIndex(columns[i]));
+    }
   }
 
-  return model()->index(current.row(), h->logicalIndex(columns[idx - 1]));
+  // Before the first editable column, editing continues in the last editable column of the previous row, when the previous row can't be edited, editing ends.
+  const QList<int> previous_row_columns = GetEditableColumns(current.row() - 1);
+  if (previous_row_columns.isEmpty()) return QModelIndex();
+
+  return model()->index(current.row() - 1, h->logicalIndex(previous_row_columns.last()));
 
 }
 
@@ -1087,8 +1106,8 @@ void PlaylistView::paintEvent(QPaintEvent *event) {
             }
           }
           else {
-            int resize_width = qMin(qMin(background_image_.size().width(), pb_width), background_image_maxsize_);
-            int resize_height = qMin(qMin(background_image_.size().height(), pb_height), background_image_maxsize_);
+            int resize_width = std::min(std::min(background_image_.size().width(), pb_width), background_image_maxsize_);
+            int resize_height = std::min(std::min(background_image_.size().height(), pb_height), background_image_maxsize_);
             cached_scaled_background_image_ = QPixmap::fromImage(background_image_.scaled(resize_width, resize_height, Qt::KeepAspectRatio, Qt::SmoothTransformation));
           }
         }
@@ -1661,8 +1680,8 @@ void PlaylistView::RatingHoverIn(const QModelIndex &idx, const QPoint pos) {
 
 void PlaylistView::RatingHoverOut() {
 
-  // This is also called when rows change, so only when hovering the rating.
-  if (editTriggers() & QAbstractItemView::NoEditTriggers || !rating_delegate_->is_mouse_over()) {
+  // This is also called when rows change, so only when hovering the rating, the rating delegate is created by Init().
+  if (!rating_delegate_ || editTriggers() & QAbstractItemView::NoEditTriggers || !rating_delegate_->is_mouse_over()) {
     return;
   }
 

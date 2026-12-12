@@ -20,6 +20,7 @@
 #include "config.h"
 
 #include <cstdio>
+#include <optional>
 
 #include <QtGlobal>
 #include <QFileInfo>
@@ -42,6 +43,12 @@ FileWriteGuard::FileWriteGuard(const QString &filename)
 bool FileWriteGuard::Init() {
 
   if (!active_) return true;
+
+  // The edited file replaces the original by renaming, which only needs write permission on the directory, so a read-only file would be changed, while writing it directly fails.
+  if (!QFileInfo(filename_).isWritable()) {
+    qLog(Error) << "File" << filename_ << "is not writable";
+    return false;
+  }
 
   temp_file_.setFileTemplate(QDir::tempPath() + "/strawberry_tag_XXXXXX."_L1 + QFileInfo(filename_).suffix());
   if (!temp_file_.open()) {
@@ -67,7 +74,7 @@ bool FileWriteGuard::Commit() {
   const QFileInfo fileinfo(filename_);
 
   // Capture the original file's permissions so they can be restored: QTemporaryFile creates the temporary file with restrictive (owner-only) permissions, and it would otherwise carry those over to the destination once renamed into place.
-  const QFile::Permissions permissions = QFile::permissions(filename_);
+  const std::optional<QFile::Permissions> permissions = Utilities::FilePermissions(filename_);
 
   QTemporaryFile temp_file(fileinfo.absolutePath() + "/.strawberry_tag_XXXXXX"_L1);
   if (!temp_file.open()) {
@@ -82,7 +89,7 @@ bool FileWriteGuard::Commit() {
   }
 
   // Restore the destination's original permissions on the temporary file before it replaces the destination.
-  if (permissions != QFile::Permissions() && !QFile::setPermissions(temp_filename, permissions)) {
+  if (permissions.has_value() && !QFile::setPermissions(temp_filename, permissions.value())) {
     qLog(Warning) << "Failed to restore permissions on" << temp_filename;
   }
 

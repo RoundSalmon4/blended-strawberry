@@ -19,6 +19,7 @@
  *
  */
 
+#include <algorithm>
 #include <cmath>
 
 #include <QList>
@@ -100,13 +101,13 @@ float RatingPainter::RatingForPos(const QPoint pos, const QRect rect) {
 
 void RatingPainter::Paint(QPainter *painter, const QRect rect, float rating) const {
 
-  QSize size(qMin(kStarSize * kStarCount, rect.width()), qMin(kStarSize, rect.height()));
+  QSize size(std::min(kStarSize * kStarCount, rect.width()), std::min(kStarSize, rect.height()));
   QPoint pos(rect.center() - QPoint(size.width() / 2, size.height() / 2));
 
   rating *= kStarCount;
 
   // Draw the stars
-  const int star = qBound(0, static_cast<int>(lround(rating * 2.0)), kStarCount * 2);
+  const int star = std::clamp(static_cast<int>(lround(rating * 2.0)), 0, kStarCount * 2);
   painter->setRenderHint(QPainter::SmoothPixmapTransform);
   painter->drawPixmap(QRect(pos, size), stars_[star], QRect(QPoint(0, 0), size));
 

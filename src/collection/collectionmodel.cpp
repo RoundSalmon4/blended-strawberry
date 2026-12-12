@@ -159,6 +159,16 @@ void CollectionModel::Reset() {
   ScheduleReset();
 }
 
+void CollectionModel::WaitForLoadingSongs() {
+
+  // The songs are loaded in the thread pool, the task has the backend, so it also loads the songs after the model was deleted.
+  const QList<QFutureWatcherBase*> watchers = findChildren<QFutureWatcherBase*>(Qt::FindDirectChildrenOnly);
+  for (QFutureWatcherBase *watcher : watchers) {
+    watcher->waitForFinished();
+  }
+
+}
+
 void CollectionModel::Clear() {
 
   if (root_) {
@@ -603,6 +613,14 @@ void CollectionModel::AddReAddOrUpdateSongsInternal(const SongList &songs) {
   SongList songs_updated;
 
   for (const Song &new_song : songs) {
+    // The collection only shows the available songs, like when it's loaded, but the statistics, rating and lyrics of unavailable songs can still change, for example when an unavailable song in a playlist is rated.
+    // A song which was deleted from the collection while it was changed is not valid.
+    if (!new_song.is_valid() || new_song.unavailable()) {
+      if (song_nodes_.contains(new_song.id())) {
+        songs_removed << song_nodes_.value(new_song.id())->metadata;
+      }
+      continue;
+    }
     if (!song_nodes_.contains(new_song.id())) {
       songs_added << new_song;
       continue;
@@ -1391,14 +1409,14 @@ QString CollectionModel::SortTextForSong(const Song &song) {
 QString CollectionModel::SortTextForYear(const int year) {
 
   const QString str = QString::number(std::max(year, 0));
-  return QStringLiteral("0").repeated(qMax(0, 4 - str.length())) + str;
+  return QStringLiteral("0").repeated(std::max<qsizetype>(0, 4 - str.length())) + str;
 
 }
 
 QString CollectionModel::SortTextForBitrate(const int bitrate) {
 
   const QString str = QString::number(bitrate);
-  return QStringLiteral("0").repeated(qMax(0, 3 - str.length())) + str;
+  return QStringLiteral("0").repeated(std::max<qsizetype>(0, 3 - str.length())) + str;
 
 }
 

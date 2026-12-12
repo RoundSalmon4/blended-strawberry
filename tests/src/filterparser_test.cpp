@@ -22,6 +22,9 @@
 #include "gtest_include.h"
 
 #include <QString>
+#include <QStringList>
+#include <QRegularExpression>
+#include <QRegularExpressionMatch>
 
 #include "includes/scoped_ptr.h"
 #include "core/song.h"
@@ -47,6 +50,23 @@ bool Accepts(const QString &filter, const Song &song) {
 
   const ScopedPtr<FilterTree> tree(FilterParser(filter).parse());
   return tree->accept(song);
+
+}
+
+// Regression test: the fields in the tooltip were a separate list, which did not have the sort fields, and the example value was not italic.
+TEST(FilterParserTest, ToolTipListsAllFields) {
+
+  const QString tooltip = FilterParser::ToolTip();
+
+  static const QRegularExpression fields_regex(u"Available fields: </span><span style=\"font-style:italic;\">([^<]*)</span>"_s);
+  const QRegularExpressionMatch fields_match = fields_regex.match(tooltip);
+  ASSERT_TRUE(fields_match.hasMatch());
+  const QStringList fields = fields_match.captured(1).split(u", "_s);
+  const QStringList expected_fields = QStringList() << u"album"_s << u"albumartist"_s << u"albumartistsort"_s << u"albumsort"_s << u"artist"_s << u"artistsort"_s << u"bitdepth"_s << u"bitrate"_s << u"comment"_s << u"composer"_s << u"composersort"_s << u"filename"_s << u"genre"_s << u"grouping"_s << u"length"_s << u"originalyear"_s << u"performer"_s << u"performersort"_s << u"playcount"_s << u"rating"_s << u"samplerate"_s << u"skipcount"_s << u"title"_s << u"titlesort"_s << u"track"_s << u"url"_s << u"year"_s;
+  EXPECT_EQ(expected_fields, fields);
+
+  EXPECT_FALSE(tooltip.contains("font-weight:italic"_L1));
+  EXPECT_TRUE(tooltip.contains("<span style=\"font-style:italic;\">4</span>"_L1));
 
 }
 
@@ -159,6 +179,32 @@ TEST(FilterParserTest, UnknownYear) {
   EXPECT_FALSE(Accepts(u"originalyear:<=0"_s, SongWithYears(-1, 1971)));
 }
 
+Song SongWithRating(const float rating) {
+  Song song;
+  song.set_rating(rating);
+  return song;
+}
+
+TEST(FilterParserTest, Rating) {
+  EXPECT_TRUE(Accepts(u"rating:4"_s, SongWithRating(0.8F)));
+  EXPECT_FALSE(Accepts(u"rating:4"_s, SongWithRating(0.9F)));
+  EXPECT_TRUE(Accepts(u"rating:>=4"_s, SongWithRating(0.9F)));
+  EXPECT_FALSE(Accepts(u"rating:>=4"_s, SongWithRating(0.6F)));
+}
+
+TEST(FilterParserTest, HalfStarRating) {
+  EXPECT_TRUE(Accepts(u"rating:4.5"_s, SongWithRating(0.9F)));
+  EXPECT_FALSE(Accepts(u"rating:4.5"_s, SongWithRating(0.8F)));
+  // A half star rating isn't the rating of songs which aren't rated.
+  EXPECT_FALSE(Accepts(u"rating:4.5"_s, SongWithRating(-1.0F)));
+  EXPECT_TRUE(Accepts(u"rating:>=4.5"_s, SongWithRating(0.9F)));
+  EXPECT_TRUE(Accepts(u"rating:>=4.5"_s, SongWithRating(1.0F)));
+  EXPECT_FALSE(Accepts(u"rating:>=4.5"_s, SongWithRating(0.8F)));
+  EXPECT_FALSE(Accepts(u"rating:>=4.5"_s, SongWithRating(-1.0F)));
+  EXPECT_TRUE(Accepts(u"rating:<0.5"_s, SongWithRating(-1.0F)));
+  EXPECT_FALSE(Accepts(u"rating:<0.5"_s, SongWithRating(0.2F)));
+}
+
 Song SongWithLength(const qint64 length_nanosec) {
   Song song;
   song.set_length_nanosec(length_nanosec);
@@ -197,6 +243,213 @@ TEST(FilterParserTest, UnknownLength) {
   EXPECT_FALSE(Accepts(u"length:0:00"_s, song));
   EXPECT_TRUE(Accepts(u"length:<0"_s, song));
   EXPECT_TRUE(Accepts(u"length:0"_s, SongWithLength(500 * kNsecPerMsec)));
+
+}
+
+// Regression test: a '!' without '=' had no operator, so "year:!2000" matched the songs from 2000 instead of leaving them out.
+TEST(FilterParserTest, ExclamationMarkIsNotEqual) {
+
+  EXPECT_FALSE(Accepts(u"year:!2000"_s, SongWithYears(2000, -1)));
+  EXPECT_TRUE(Accepts(u"year:!2000"_s, SongWithYears(2011, -1)));
+  EXPECT_FALSE(Accepts(u"length:!3:45"_s, SongWithLength(225 * kNsecPerSec)));
+  EXPECT_FALSE(Accepts(u"rating:!4"_s, SongWithRating(0.8F)));
+  EXPECT_FALSE(Accepts(u"title:!live"_s, SongWithTitle(u"Live"_s)));
+  EXPECT_TRUE(Accepts(u"title:!live"_s, SongWithTitle(u"Studio"_s)));
+
+  // The other operators starting with '!' and '=' are unchanged.
+  EXPECT_FALSE(Accepts(u"year:!=2000"_s, SongWithYears(2000, -1)));
+  EXPECT_TRUE(Accepts(u"year:=2000"_s, SongWithYears(2000, -1)));
+
+}
+
+// Regression test: a rating which is not a rating was compared as not rated, so "rating:6" and "rating:abc" matched the songs which are not rated, and "rating:>7" matched all rated songs.
+TEST(FilterParserTest, InvalidRatingIsNotCompared) {
+
+  EXPECT_FALSE(Accepts(u"rating:6"_s, SongWithRating(-1.0F)));
+  EXPECT_FALSE(Accepts(u"rating:abc"_s, SongWithRating(-1.0F)));
+  EXPECT_FALSE(Accepts(u"rating:-1"_s, SongWithRating(-1.0F)));
+  EXPECT_FALSE(Accepts(u"rating:fabc"_s, SongWithRating(-1.0F)));
+  EXPECT_FALSE(Accepts(u"rating:>7"_s, SongWithRating(0.8F)));
+  EXPECT_FALSE(Accepts(u"rating:>abc"_s, SongWithRating(0.8F)));
+
+  // A rating of 0 is still the songs which are not rated, and a float is still compared as it is.
+  EXPECT_TRUE(Accepts(u"rating:0"_s, SongWithRating(-1.0F)));
+  EXPECT_TRUE(Accepts(u"rating:>f0.5"_s, SongWithRating(0.8F)));
+  EXPECT_FALSE(Accepts(u"rating:>f0.9"_s, SongWithRating(0.8F)));
+
+  // It's searched for as text instead, like a value which is not a number for the other number columns.
+  Song song_with_title = SongWithTitle(u"Top 10"_s);
+  song_with_title.set_rating(-1.0F);
+  EXPECT_TRUE(Accepts(u"rating:10"_s, song_with_title));
+
+}
+
+// Regression test: a length which is not a time was compared as 0 seconds, so "length:>3m" matched all songs, and "length:<abc" matched the songs with an unknown length.
+TEST(FilterParserTest, InvalidLengthIsNotCompared) {
+
+  const Song song = SongWithLength(225 * kNsecPerSec);
+  EXPECT_FALSE(Accepts(u"length:>3m"_s, song));
+  EXPECT_FALSE(Accepts(u"length:!=abc"_s, song));
+  EXPECT_FALSE(Accepts(u"length:<abc"_s, SongWithLength(-1)));
+  EXPECT_FALSE(Accepts(u"length:1:2:3:4"_s, SongWithLength(0)));
+
+  // It's searched for as text instead, like a value which is not a number for the other number columns.
+  Song song_with_title = SongWithTitle(u"3m Remix"_s);
+  song_with_title.set_length_nanosec(225 * kNsecPerSec);
+  EXPECT_TRUE(Accepts(u"length:3m"_s, song_with_title));
+
+}
+
+// Regression test: a length with too many digits overflowed when it was parsed.
+TEST(FilterParserTest, TooLargeLengthIsNotCompared) {
+
+  const Song song = SongWithLength(225 * kNsecPerSec);
+  EXPECT_FALSE(Accepts(u"length:<99999999999999999999"_s, song));
+  EXPECT_FALSE(Accepts(u"length:<999999999999999999:00"_s, song));
+  EXPECT_TRUE(Accepts(u"length:<9999999999"_s, song));
+  EXPECT_TRUE(Accepts(u"length:<99999999:00:00"_s, song));
+
+}
+
+// Regression test: an OR without a search term after it, like while typing "foo OR -live", matched all songs.
+TEST(FilterParserTest, OrWithoutSearchTermIsIgnored) {
+
+  EXPECT_TRUE(Accepts(u"foo OR -"_s, SongWithTitle(u"foo"_s)));
+  EXPECT_FALSE(Accepts(u"foo OR -"_s, SongWithTitle(u"bar"_s)));
+  EXPECT_FALSE(Accepts(u"foo OR "_s, SongWithTitle(u"bar"_s)));
+  EXPECT_FALSE(Accepts(u"foo OR ()"_s, SongWithTitle(u"bar"_s)));
+  EXPECT_FALSE(Accepts(u"- OR foo"_s, SongWithTitle(u"bar"_s)));
+  // The OR after the '-' is not the search term to leave out.
+  EXPECT_TRUE(Accepts(u"- OR foo"_s, SongWithTitle(u"foo"_s)));
+  EXPECT_TRUE(Accepts(u"- OR foo"_s, SongWithTitle(u"foo or"_s)));
+  EXPECT_TRUE(Accepts(u"-OR foo"_s, SongWithTitle(u"foo or"_s)));
+  // Only empty search terms are still all songs.
+  EXPECT_TRUE(Accepts(u"- OR -"_s, SongWithTitle(u"bar"_s)));
+  EXPECT_TRUE(Accepts(u"- OR -"_s, SongWithTitle(u"or"_s)));
+  // A '-' before other search terms still leaves them out.
+  EXPECT_FALSE(Accepts(u"-foo OR bar"_s, SongWithTitle(u"foo"_s)));
+  EXPECT_TRUE(Accepts(u"-foo OR bar"_s, SongWithTitle(u"baz"_s)));
+  EXPECT_FALSE(Accepts(u"- foo"_s, SongWithTitle(u"foo"_s)));
+  // An OR at the end of the filter or before a closing parenthesis is the operator, not a search term.
+  EXPECT_TRUE(Accepts(u"foo OR"_s, SongWithTitle(u"foo"_s)));
+  EXPECT_FALSE(Accepts(u"foo OR"_s, SongWithTitle(u"bar"_s)));
+  EXPECT_FALSE(Accepts(u"foo OR - OR"_s, SongWithTitle(u"bar"_s)));
+  EXPECT_TRUE(Accepts(u"foo OR - OR"_s, SongWithTitle(u"foo"_s)));
+  EXPECT_FALSE(Accepts(u"(foo OR - OR)"_s, SongWithTitle(u"bar"_s)));
+  EXPECT_TRUE(Accepts(u"(foo OR)"_s, SongWithTitle(u"foo"_s)));
+  EXPECT_TRUE(Accepts(u"(foo OR) bar"_s, SongWithTitle(u"foo bar"_s)));
+  EXPECT_FALSE(Accepts(u"(foo OR) bar"_s, SongWithTitle(u"foo"_s)));
+  // Consecutive ORs have empty search terms between them.
+  EXPECT_FALSE(Accepts(u"foo OR OR"_s, SongWithTitle(u"or"_s)));
+  EXPECT_TRUE(Accepts(u"foo OR OR"_s, SongWithTitle(u"foo"_s)));
+  EXPECT_TRUE(Accepts(u"foo OR OR bar"_s, SongWithTitle(u"bar"_s)));
+  EXPECT_TRUE(Accepts(u"foo OR OR bar"_s, SongWithTitle(u"foo"_s)));
+  EXPECT_FALSE(Accepts(u"foo OR OR bar"_s, SongWithTitle(u"or"_s)));
+  EXPECT_TRUE(Accepts(u"foo OR OR OR bar"_s, SongWithTitle(u"bar"_s)));
+  EXPECT_TRUE(Accepts(u"(foo OR OR) bar"_s, SongWithTitle(u"foo bar"_s)));
+  EXPECT_FALSE(Accepts(u"(foo OR OR) bar"_s, SongWithTitle(u"or bar"_s)));
+  // A word starting with OR is still a search term.
+  EXPECT_TRUE(Accepts(u"foo ORANGE"_s, SongWithTitle(u"foo orange"_s)));
+  EXPECT_FALSE(Accepts(u"foo ORANGE"_s, SongWithTitle(u"foo"_s)));
+
+}
+
+// Regression test: a closing parenthesis without an opening parenthesis ended the filter, so the rest of the filter was ignored.
+TEST(FilterParserTest, ClosingParenthesisWithoutOpeningParenthesisIsIgnored) {
+
+  EXPECT_TRUE(Accepts(u"foo ) bar"_s, SongWithTitle(u"foo bar"_s)));
+  EXPECT_FALSE(Accepts(u"foo ) bar"_s, SongWithTitle(u"foo"_s)));
+  EXPECT_TRUE(Accepts(u") foo"_s, SongWithTitle(u"foo"_s)));
+  EXPECT_FALSE(Accepts(u") foo"_s, SongWithTitle(u"bar"_s)));
+  EXPECT_FALSE(Accepts(u"(foo) ) bar"_s, SongWithTitle(u"foo"_s)));
+  // After a '-', the search term after the closing parenthesis is still left out.
+  EXPECT_FALSE(Accepts(u"foo OR -)bar"_s, SongWithTitle(u"bar"_s)));
+  EXPECT_TRUE(Accepts(u"foo OR -)bar"_s, SongWithTitle(u"baz"_s)));
+  EXPECT_FALSE(Accepts(u"-) bar"_s, SongWithTitle(u"bar"_s)));
+  EXPECT_TRUE(Accepts(u"-) bar"_s, SongWithTitle(u"baz"_s)));
+  // After a column or a comparison operator, the value after the closing parenthesis is still compared.
+  EXPECT_TRUE(Accepts(u"title:=)foo"_s, SongWithTitle(u"foo"_s)));
+  EXPECT_FALSE(Accepts(u"title:=)foo"_s, SongWithTitle(QString())));
+  EXPECT_TRUE(Accepts(u"title:)foo"_s, SongWithTitle(u"foobar"_s)));
+  EXPECT_TRUE(Accepts(u"year:=)2011"_s, SongWithYears(2011, -1)));
+  EXPECT_FALSE(Accepts(u"year:=)2011"_s, SongWithYears(2010, -1)));
+  EXPECT_TRUE(Accepts(u"year:>)2010"_s, SongWithYears(2011, -1)));
+  EXPECT_FALSE(Accepts(u"year:>)2010"_s, SongWithYears(2010, -1)));
+  EXPECT_TRUE(Accepts(u"title:=)OR"_s, SongWithTitle(u"or"_s)));
+  EXPECT_TRUE(Accepts(u"title:=) OR foo"_s, SongWithTitle(u"foo"_s)));
+  // In parentheses, the closing parenthesis ends the group, the '-' without a search term is left out.
+  EXPECT_TRUE(Accepts(u"(foo -) bar"_s, SongWithTitle(u"foo bar"_s)));
+  EXPECT_FALSE(Accepts(u"(foo -) bar"_s, SongWithTitle(u"bar"_s)));
+  // A closing parenthesis in quotes is part of the value.
+  EXPECT_TRUE(Accepts(u"\"foo)\""_s, SongWithTitle(u"foo)"_s)));
+  EXPECT_FALSE(Accepts(u"\"foo)\""_s, SongWithTitle(u"foo"_s)));
+
+}
+
+// Regression test: the <> and == operators were taken for < and = followed by the value.
+TEST(FilterParserTest, TwoCharacterOperators) {
+
+  EXPECT_FALSE(Accepts(u"year:<>2011"_s, SongWithYears(2011, -1)));
+  EXPECT_TRUE(Accepts(u"year:<>2011"_s, SongWithYears(2010, -1)));
+  EXPECT_TRUE(Accepts(u"year:==2011"_s, SongWithYears(2011, -1)));
+  EXPECT_FALSE(Accepts(u"year:==2011"_s, SongWithYears(2010, -1)));
+  EXPECT_FALSE(Accepts(u"title:<>foo"_s, SongWithTitle(u"foo"_s)));
+  EXPECT_TRUE(Accepts(u"title:<>foo"_s, SongWithTitle(u"bar"_s)));
+  EXPECT_TRUE(Accepts(u"title:==foo"_s, SongWithTitle(u"foo"_s)));
+  EXPECT_FALSE(Accepts(u"title:==foo"_s, SongWithTitle(u"foobar"_s)));
+  // The other operators are still parsed.
+  EXPECT_TRUE(Accepts(u"year:>=2011"_s, SongWithYears(2011, -1)));
+  EXPECT_FALSE(Accepts(u"year:>=2011"_s, SongWithYears(2010, -1)));
+  EXPECT_TRUE(Accepts(u"year:!=2011"_s, SongWithYears(2010, -1)));
+  EXPECT_FALSE(Accepts(u"year:!=2011"_s, SongWithYears(2011, -1)));
+  EXPECT_TRUE(Accepts(u"year:<=2011"_s, SongWithYears(2011, -1)));
+  EXPECT_TRUE(Accepts(u"title:=foo"_s, SongWithTitle(u"foo"_s)));
+  // Like =, == without a value searches for songs where the field is empty.
+  EXPECT_TRUE(Accepts(u"title:=="_s, SongWithTitle(QString())));
+  EXPECT_FALSE(Accepts(u"title:=="_s, SongWithTitle(u"foo"_s)));
+  EXPECT_TRUE(Accepts(u"title:="_s, SongWithTitle(QString())));
+  EXPECT_FALSE(Accepts(u"title:="_s, SongWithTitle(u"foo"_s)));
+
+}
+
+// Regression test: an equal operator without a value for a column which is not text, like "year:==", was searched for as an empty text, which matched all songs, so in an OR all songs were shown.
+TEST(FilterParserTest, EmptyValueForNumberColumnIsIgnoredInOr) {
+
+  EXPECT_FALSE(Accepts(u"foo OR year:=="_s, SongWithTitle(u"bar"_s)));
+  EXPECT_FALSE(Accepts(u"foo OR year:="_s, SongWithTitle(u"bar"_s)));
+  EXPECT_TRUE(Accepts(u"foo OR year:=="_s, SongWithTitle(u"foo"_s)));
+  // The length and the rating are also not compared without a value, the empty value was taken as a length of 0 and as no rating.
+  EXPECT_FALSE(Accepts(u"length:= OR foo"_s, SongWithLength(0)));
+  EXPECT_FALSE(Accepts(u"length:== OR foo"_s, SongWithLength(0)));
+  EXPECT_FALSE(Accepts(u"rating:= OR foo"_s, SongWithRating(-1)));
+  EXPECT_FALSE(Accepts(u"rating:== OR foo"_s, SongWithRating(-1)));
+  EXPECT_TRUE(Accepts(u"length:= OR foo"_s, SongWithTitle(u"foo"_s)));
+  EXPECT_TRUE(Accepts(u"rating:= OR foo"_s, SongWithTitle(u"foo"_s)));
+  // An OR after the comparison without a value is the operator, not the value.
+  EXPECT_TRUE(Accepts(u"year:== OR foo"_s, SongWithTitle(u"foo"_s)));
+  EXPECT_FALSE(Accepts(u"year:== OR foo"_s, SongWithTitle(u"or"_s)));
+  EXPECT_TRUE(Accepts(u"year:= OR foo"_s, SongWithTitle(u"foo"_s)));
+  EXPECT_TRUE(Accepts(u"year: OR foo"_s, SongWithTitle(u"foo"_s)));
+  EXPECT_TRUE(Accepts(u"foo OR year:== OR bar"_s, SongWithTitle(u"bar"_s)));
+  EXPECT_FALSE(Accepts(u"foo OR year:== OR bar"_s, SongWithTitle(u"or"_s)));
+  // For a text column, the comparison without a value is still searched for.
+  EXPECT_TRUE(Accepts(u"title:== OR foo"_s, SongWithTitle(QString())));
+  EXPECT_TRUE(Accepts(u"title:== OR foo"_s, SongWithTitle(u"foo"_s)));
+  EXPECT_FALSE(Accepts(u"title:== OR foo"_s, SongWithTitle(u"bar"_s)));
+  // A value after a space is still the value, also when it starts with OR.
+  EXPECT_TRUE(Accepts(u"year:> 2010"_s, SongWithYears(2011, -1)));
+  EXPECT_FALSE(Accepts(u"year:> 2010"_s, SongWithYears(2010, -1)));
+  EXPECT_TRUE(Accepts(u"title:= ORANGE"_s, SongWithTitle(u"orange"_s)));
+  // Only a space after the last operator makes an OR the operator, a space before it doesn't.
+  EXPECT_TRUE(Accepts(u"title: =OR"_s, SongWithTitle(u"or"_s)));
+  EXPECT_FALSE(Accepts(u"title: =OR"_s, SongWithTitle(QString())));
+  EXPECT_TRUE(Accepts(u"title: ==OR"_s, SongWithTitle(u"or"_s)));
+  EXPECT_TRUE(Accepts(u"year: =OR foo"_s, SongWithTitle(u"or foo"_s)));
+  EXPECT_FALSE(Accepts(u"year: =OR foo"_s, SongWithTitle(u"foo"_s)));
+  EXPECT_TRUE(Accepts(u"title: = OR foo"_s, SongWithTitle(u"foo"_s)));
+  // With a value, the column is still compared.
+  EXPECT_FALSE(Accepts(u"foo OR year:==2011"_s, SongWithYears(2010, -1)));
+  EXPECT_TRUE(Accepts(u"foo OR year:==2011"_s, SongWithYears(2011, -1)));
 
 }
 

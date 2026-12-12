@@ -44,7 +44,7 @@
 
 #include "core/logging.h"
 
-#include "mpris_common.h"
+#include "mpris2_helpers.h"
 #include "mpris2.h"
 
 #include "constants/timeconstants.h"
@@ -212,7 +212,7 @@ void Mpris2::EngineStateChanged(EngineBase::State newState) {
   EmitNotification(u"CanPlay"_s);
   EmitNotification(u"CanPause"_s);
   EmitNotification(u"PlaybackStatus"_s, PlaybackStatus(newState));
-  if (newState == EngineBase::State::Playing) EmitNotification(u"CanSeek"_s, CanSeek(newState));
+  EmitNotification(u"CanSeek"_s, CanSeek(newState));
 
 }
 
@@ -547,10 +547,10 @@ void Mpris2::AlbumCoverLoaded(const Song &song, const AlbumCoverLoaderResult &re
   if (playlist_item_uuid.isNull()) return;
 
   last_metadata_ = QVariantMap();
-  song.ToXesam(&last_metadata_);
+  song.ToXesam(last_metadata_);
 
-  using MPRIS2Common::AddMetadata;
-  AddMetadata(u"mpris:trackid"_s, current_track_id(playlist_item_uuid), &last_metadata_);
+  using MPRIS2_Helpers::AddMetadata;
+  AddMetadata(u"mpris:trackid"_s, current_track_id(playlist_item_uuid), last_metadata_);
 
   QUrl cover_url;
   if (result.album_cover.cover_url.isValid() && result.album_cover.cover_url.isLocalFile() && QFile(result.album_cover.cover_url.toLocalFile()).exists()) {
@@ -567,11 +567,11 @@ void Mpris2::AlbumCoverLoaded(const Song &song, const AlbumCoverLoaderResult &re
   }
 
   if (cover_url.isValid()) {
-    AddMetadata(u"mpris:artUrl"_s, cover_url.toString(), &last_metadata_);
+    AddMetadata(u"mpris:artUrl"_s, cover_url.toString(), last_metadata_);
   }
 
-  AddMetadata(u"year"_s, song.year(), &last_metadata_);
-  AddMetadata(u"bitrate"_s, song.bitrate(), &last_metadata_);
+  AddMetadata(u"year"_s, song.year(), last_metadata_);
+  AddMetadata(u"bitrate"_s, song.bitrate(), last_metadata_);
 
   EmitNotification(u"Metadata"_s, last_metadata_);
 
@@ -582,7 +582,7 @@ double Mpris2::Volume() const {
 }
 
 void Mpris2::SetVolume(const double volume) {
-  player_->SetVolume(static_cast<uint>(qBound(0L, lround(volume * 100.0), 100L)));
+  player_->SetVolume(static_cast<uint>(std::clamp(lround(volume * 100.0), 0L, 100L)));
 }
 
 qint64 Mpris2::Position() const {
@@ -635,7 +635,16 @@ bool Mpris2::CanSeek() const {
 }
 
 bool Mpris2::CanSeek(EngineBase::State state) const {
-  return player_->GetCurrentItem() && state != EngineBase::State::Empty && !player_->GetCurrentItem()->EffectiveMetadata().is_stream();
+
+  const PlaylistItemPtr current_item = player_->GetCurrentItem();
+  if (!current_item) return false;
+
+  return CanSeek(state, !(current_item->options() & PlaylistItem::Option::SeekDisabled), current_item->EffectiveMetadata().length_nanosec());
+
+}
+
+bool Mpris2::CanSeek(const EngineBase::State state, const bool seek_enabled, const qint64 length_nanosec) {
+  return seek_enabled && (state == EngineBase::State::Playing || state == EngineBase::State::Paused) && length_nanosec > 0;
 }
 
 bool Mpris2::CanControl() const { return true; }
@@ -787,7 +796,7 @@ TrackMetadata Mpris2::GetTracksMetadata(const Track_Ids &tracks) const {
       continue;
     }
     QVariantMap track_map;
-    playlist_item->EffectiveMetadata().ToXesam(&track_map);
+    playlist_item->EffectiveMetadata().ToXesam(track_map);
     track_map.insert(u"mpris:trackid"_s, QVariant::fromValue(track_object_path));
     track_metadata << track_map;
   }

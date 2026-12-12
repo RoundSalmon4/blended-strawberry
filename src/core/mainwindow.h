@@ -39,6 +39,7 @@
 #include <QPoint>
 #include <QMimeData>
 #include <QList>
+#include <QMap>
 #include <QByteArray>
 #include <QString>
 #include <QStringList>
@@ -53,7 +54,7 @@
 #include "core/platforminterface.h"
 #include "core/song.h"
 #include "core/commandlineoptions.h"
-#include "tagreader/tagreaderclient.h"
+#include "tagger/taggerclient.h"
 #include "osd/osdbase.h"
 #include "playlist/playlist.h"
 #include "playlist/playlistitem.h"
@@ -249,7 +250,7 @@ class MainWindow : public QMainWindow, public PlatformInterface {
   TagEditor *CreateTagEditor();
   LyricsEditor *CreateLyricsEditor();
   // Gets the selected songs in the current playlist which can be edited, returns false when there are none.
-  bool GetSelectedPlaylistSongs(SongList *songs, PlaylistItemPtrList *items) const;
+  bool GetSelectedPlaylistSongs(SongList &songs, PlaylistItemPtrList &items) const;
   // Updates the playlist items of the songs saved by the tag editor or the lyrics editor.
   void UpdateEditedPlaylistItems(SongEditor *song_editor, Playlist *playlist);
   void OpenSettingsDialog();
@@ -303,7 +304,31 @@ class MainWindow : public QMainWindow, public PlatformInterface {
 #endif
 
  private:
+  enum class StreamingViewType {
+    Library,
+    Favorites,
+  };
+
+  class StreamingServiceTab {
+   public:
+    Song::Source source;
+    QString settings_group;
+    bool enabled;
+    QString name;
+    QString icon;
+    QString label;
+    StreamingViewType view_type;
+  };
+
   void SaveSettings();
+
+  // Returns the streaming services which are supported, with their tab and whether they're enabled.
+  QList<StreamingServiceTab> StreamingServiceTabs() const;
+  // Adds the streaming services and their tabs which are enabled, and removes the ones which are disabled.
+  // At startup the tabs are added before the order of the tabs is loaded, later they're added at the end.
+  void ReloadStreamingServices(const bool startup = false);
+  void AddStreamingService(const StreamingServiceTab &tab, const bool startup);
+  void RemoveStreamingService(const Song::Source source);
 
   static void ApplyAddBehaviour(const BehaviourSettings::AddBehaviour b, MimeData *mimedata);
   void ApplyPlayBehaviour(const BehaviourSettings::PlayBehaviour b, MimeData *mimedata) const;
@@ -371,27 +396,12 @@ class MainWindow : public QMainWindow, public PlatformInterface {
 #endif
   ScopedPtr<TrackSelectionDialog> track_selection_dialog_;
   PlaylistItemPtrList autocomplete_tag_items_;
+  QPointer<Playlist> autocomplete_tag_playlist_;
 
   SmartPlaylistsViewContainer *smartplaylists_view_;
 
-#ifdef HAVE_SUBSONIC
-  StreamingLibraryView *subsonic_view_;
-#endif
-#ifdef HAVE_TIDAL
-  StreamingFavoritesView *tidal_view_;
-#endif
-#ifdef HAVE_SPOTIFY
-  StreamingFavoritesView *spotify_view_;
-#endif
-#ifdef HAVE_QOBUZ
-  StreamingFavoritesView *qobuz_view_;
-#endif
-#ifdef HAVE_PLEX
-  StreamingLibraryView *plex_view_;
-#endif
-#ifdef HAVE_JELLYFIN
-  StreamingFavoritesView *jellyfin_view_;
-#endif
+  // The views of the streaming services which are enabled, a StreamingLibraryView or a StreamingFavoritesView.
+  QMap<Song::Source, QWidget*> streaming_views_;
 
   RadioViewContainer *radio_view_;
 

@@ -45,7 +45,7 @@
 
 class QTimer;
 class UrlHandlers;
-class TagReaderClient;
+class TaggerClient;
 class CollectionBackendInterface;
 class PlaylistParser;
 class ParserBase;
@@ -61,7 +61,7 @@ class SongLoader : public QObject {
  public:
   explicit SongLoader(const SharedPtr<UrlHandlers> url_handlers,
                       const SharedPtr<CollectionBackendInterface> collection_backend,
-                      const SharedPtr<TagReaderClient> tagreader_client,
+                      const SharedPtr<TaggerClient> tagger_client,
                       QObject *parent = nullptr);
 
   ~SongLoader() override;
@@ -122,8 +122,12 @@ class SongLoader : public QObject {
   Result LoadLocal(const QString &filename);
   SongList CollectionSongs(const QString &filename) const;
   SongLoader::Result LoadLocalAsync(const QString &filename);
-  void EffectiveSongLoad(Song *song);
-  Result LoadLocalPartial(const QString &filename);
+  void EffectiveSongLoad(Song &song);
+  bool IsMediaFile(const QString &filename) const;
+  // Loads the tracks of the CUE sheet of the media file to songs, the relative filenames in the CUE sheet are in the directory of the media file.
+  // Without the collection lookup, the tracks are not replaced by the tracks in the collection, and the metadata of each media file is only read once.
+  // Without reporting errors, a CUE sheet which can't be read and missing media files in it are not added to the errors.
+  Result LoadCueSheet(const QString &media_filename, const QString &cue_filename, SongList &songs, const bool collection_lookup, const bool report_errors);
   void LoadLocalDirectory(const QString &filename);
   void LoadPlaylist(ParserBase *parser, const QString &filename);
 
@@ -156,7 +160,7 @@ class SongLoader : public QObject {
 
   const SharedPtr<UrlHandlers> url_handlers_;
   const SharedPtr<CollectionBackendInterface> collection_backend_;
-  const SharedPtr<TagReaderClient> tagreader_client_;
+  const SharedPtr<TaggerClient> tagger_client_;
   QTimer *timeout_timer_;
   PlaylistParser *playlist_parser_;
   CueParser *cue_parser_;

@@ -84,6 +84,7 @@ class ContextView : public QWidget {
 
  private:
   void AddActions();
+  static QString LyricsProviderText(const QString &provider);
   static QString DataLabelText(const int value, const QString &suffix);
   static void SetDataLabel(QLabel *title_label, QLabel *label, const QString &text);
   void NoSong();
@@ -97,7 +98,7 @@ class ContextView : public QWidget {
     QString synced_lyrics;
     std::optional<Utilities::LRCLines> lrc_lines = Utilities::LRCLines();
   };
-  static const std::optional<Utilities::LRCLines> &ParseSyncedLyrics(ParsedSyncedLyrics *parsed_synced_lyrics, const QString &synced_lyrics);
+  static const std::optional<Utilities::LRCLines> &ParseSyncedLyrics(ParsedSyncedLyrics &parsed_synced_lyrics, const QString &synced_lyrics);
   void SetSyncedLyricsText(const QString &provider);
   void SetSyncedLyricsLineFormat(const qsizetype line, const bool active);
   qint64 SyncedLyricsPositionMsec() const;
@@ -139,7 +140,6 @@ class ContextView : public QWidget {
   void Playing();
   void Paused();
   void Stopped();
-  void Error();
   void Seeked(const qint64 microseconds);
   void SongChanged(const Song &song);
   void AlbumCoverLoaded(const Song &song, const QImage &image);

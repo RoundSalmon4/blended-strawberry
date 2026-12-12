@@ -65,7 +65,7 @@ using namespace Qt::Literals::StringLiterals;
 class ParserBase;
 
 PlaylistManager::PlaylistManager(const SharedPtr<TaskManager> task_manager,
-                                 const SharedPtr<TagReaderClient> tagreader_client,
+                                 const SharedPtr<TaggerClient> tagger_client,
                                  const SharedPtr<UrlHandlers> url_handlers,
                                  const SharedPtr<PlaylistBackend> playlist_backend,
                                  const SharedPtr<CollectionBackend> collection_backend,
@@ -73,7 +73,7 @@ PlaylistManager::PlaylistManager(const SharedPtr<TaskManager> task_manager,
                                  QObject *parent)
     : PlaylistManagerInterface(parent),
       task_manager_(task_manager),
-      tagreader_client_(tagreader_client),
+      tagger_client_(tagger_client),
       url_handlers_(url_handlers),
       playlist_backend_(playlist_backend),
       collection_backend_(collection_backend),
@@ -103,7 +103,7 @@ void PlaylistManager::Init(PlaylistSequence *sequence, PlaylistContainer *playli
   sequence_ = sequence;
   playlist_container_ = playlist_container;
 
-  parser_ = new PlaylistParser(tagreader_client_, collection_backend_, this);
+  parser_ = new PlaylistParser(tagger_client_, collection_backend_, this);
 
   QObject::connect(&*collection_backend_, &CollectionBackend::SongsChanged, this, &PlaylistManager::UpdateCollectionSongs);
   QObject::connect(&*collection_backend_, &CollectionBackend::SongsStatisticsChanged, this, &PlaylistManager::UpdateCollectionSongs);
@@ -219,7 +219,7 @@ QItemSelection PlaylistManager::selection(const int id) const {
 
 Playlist *PlaylistManager::AddPlaylist(const int id, const QString &name, const QString &special_type, const QString &ui_path, const bool favorite) {
 
-  Playlist *ret = new Playlist(task_manager_, url_handlers_, playlist_backend_, collection_backend_, tagreader_client_, id, special_type, favorite);
+  Playlist *ret = new Playlist(task_manager_, url_handlers_, playlist_backend_, collection_backend_, tagger_client_, id, special_type, favorite);
   ret->set_sequence(sequence_);
   ret->set_ui_path(ui_path);
 
@@ -341,7 +341,7 @@ void PlaylistManager::SaveWithUI(const int id, const QString &playlist_name) {
 
   QFileInfo fileinfo;
   Q_FOREVER {
-    filename = GetSaveFileName(filename, filters, &last_save_filter);
+    filename = GetSaveFileName(filename, filters, last_save_filter);
     if (filename.isEmpty()) return;
     fileinfo.setFile(filename);
 
@@ -386,7 +386,7 @@ void PlaylistManager::SaveWithUI(const int id, const QString &playlist_name) {
 
 }
 
-QString PlaylistManager::GetSaveFileName(const QString &filename, const QString &filters, QString *selected_filter) const {
+QString PlaylistManager::GetSaveFileName(const QString &filename, const QString &filters, QString &selected_filter) const {
 
   QFileDialog dialog(nullptr, tr("Save playlist", "Title of the playlist save dialog."));
 #ifdef Q_OS_MACOS
@@ -397,7 +397,7 @@ QString PlaylistManager::GetSaveFileName(const QString &filename, const QString 
   dialog.setAcceptMode(QFileDialog::AcceptSave);
   dialog.setFileMode(QFileDialog::AnyFile);
   dialog.setNameFilters(filters.split(u";;"_s));
-  dialog.selectNameFilter(*selected_filter);
+  dialog.selectNameFilter(selected_filter);
   const QFileInfo fileinfo(filename);
   dialog.setDirectory(fileinfo.path());
   dialog.selectFile(fileinfo.fileName());
@@ -416,7 +416,7 @@ QString PlaylistManager::GetSaveFileName(const QString &filename, const QString 
 
   if (dialog.exec() != QDialog::Accepted) return QString();
 
-  *selected_filter = dialog.selectedNameFilter();
+  selected_filter = dialog.selectedNameFilter();
 
   return dialog.selectedFiles().value(0);
 
@@ -852,7 +852,7 @@ void PlaylistManager::SaveAllPlaylists() {
   }
 
   const QString path = dialog.path();
-  if (path.isEmpty() || !QDir().exists(path)) return;
+  if (path.isEmpty() || !QFileInfo(path).isDir()) return;
 
   QString extension = dialog.extension();
   if (extension.isEmpty()) extension = parser()->default_extension();

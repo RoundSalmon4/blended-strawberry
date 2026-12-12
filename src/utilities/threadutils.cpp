@@ -1,7 +1,7 @@
 /*
  * Strawberry Music Player
  * Copyright 2010, David Sansome <me@davidsansome.com>
- * Copyright 2018-2021, Jonas Kvinge <jonas@jkvinge.net>
+ * Copyright 2018-2026, Jonas Kvinge <jonas@jkvinge.net>
  *
  * Strawberry is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -33,24 +33,31 @@
 
 namespace Utilities {
 
+#ifdef Q_OS_LINUX
+namespace {
+
+// From the ioprio_set system call, the priority is the class shifted by 13 bits, with the level within the class in the lower bits.
+constexpr int kIoPrioWhoProcess = 1;
+constexpr int kIoPrioClassShift = 13;
+// The level within the class, from 0 (highest) to 7 (lowest), 4 is the default, the idle class has no levels, and the class none, which resets the priority, is rejected with a level.
+constexpr int kIoPrioLevel = 4;
+
+long GetThreadId() {
+  return syscall(SYS_gettid);
+}
+
+}  // namespace
+#endif  // Q_OS_LINUX
+
 long SetThreadIOPriority(const IoPriority priority) {
 
 #ifdef Q_OS_LINUX
-  return syscall(SYS_ioprio_set, IOPRIO_WHO_PROCESS, GetThreadId(), 4 | static_cast<int>(priority) << IOPRIO_CLASS_SHIFT);
+  const int level = priority == IoPriority::IOPRIO_CLASS_NONE ? 0 : kIoPrioLevel;
+  return syscall(SYS_ioprio_set, kIoPrioWhoProcess, GetThreadId(), level | static_cast<int>(priority) << kIoPrioClassShift);
 #elif defined(Q_OS_MACOS)
   return setpriority(PRIO_DARWIN_THREAD, 0, priority == IoPriority::IOPRIO_CLASS_IDLE ? PRIO_DARWIN_BG : 0);
 #else
   Q_UNUSED(priority);
-  return 0;
-#endif
-
-}
-
-long GetThreadId() {
-
-#ifdef Q_OS_LINUX
-  return syscall(SYS_gettid);
-#else
   return 0;
 #endif
 

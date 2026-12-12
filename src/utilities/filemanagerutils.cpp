@@ -23,15 +23,14 @@
 #include <QString>
 #include <QStringList>
 #include <QUrl>
-#include <QRegularExpression>
 #include <QFile>
 #include <QFileInfo>
 #include <QDir>
-#include <QSettings>
 #include <QStandardPaths>
 #include <QProcess>
 #include <QDesktopServices>
 #include <QMessageBox>
+#include <QWidget>
 
 #include "filemanagerutils.h"
 #include "core/logging.h"
@@ -40,8 +39,19 @@ using namespace Qt::Literals::StringLiterals;
 
 namespace Utilities {
 
-#if defined(Q_OS_UNIX) && !defined(Q_OS_MACOS)
 namespace {
+
+// More directories than this are not opened, and more than the confirmation limit are only opened when the user confirms.
+constexpr qsizetype kMaxDirectories = 50;
+constexpr qsizetype kConfirmDirectories = 5;
+
+void OpenDirectoryWithDesktopServices(const QString &path) {
+
+  QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+
+}
+
+#if defined(Q_OS_UNIX) && !defined(Q_OS_MACOS)
 
 constexpr int kXdgMimeTimeoutMs = 5000;
 
@@ -49,6 +59,97 @@ struct FileManagerCommand {
   QString program;
   QStringList params;
 };
+
+// Returns the value of the Exec key in the Desktop Entry group of the desktop file, with the escape sequences of the value replaced, or a null string if it has none.
+// The desktop file is not read with QSettings, since the INI format makes a list of a value with a comma, and has other quoting and escaping.
+QString DesktopFileExec(const QString &filename) {
+
+  QFile file(filename);
+  if (!file.open(QIODevice::ReadOnly)) return QString();
+
+  bool desktop_entry_group = false;
+  const QStringList lines = QString::fromUtf8(file.readAll()).split(u'\n');
+  for (const QString &line : lines) {
+    const QString trimmed_line = line.trimmed();
+    if (trimmed_line.isEmpty() || trimmed_line.startsWith(u'#')) continue;
+    if (trimmed_line.startsWith(u'[')) {
+      desktop_entry_group = trimmed_line == "[Desktop Entry]"_L1;
+      continue;
+    }
+    if (!desktop_entry_group) continue;
+    const qsizetype equal_sign = trimmed_line.indexOf(u'=');
+    if (equal_sign < 0 || trimmed_line.left(equal_sign).trimmed() != "Exec"_L1) continue;
+    const QString value = trimmed_line.mid(equal_sign + 1).trimmed();
+    QString unescaped_value;
+    for (qsizetype i = 0; i < value.size(); ++i) {
+      if (value[i] != u'\\' || i + 1 == value.size()) {
+        unescaped_value += value[i];
+        continue;
+      }
+      const QChar escaped_char = value[++i];
+      if (escaped_char == u's') unescaped_value += u' ';
+      else if (escaped_char == u'n') unescaped_value += u'\n';
+      else if (escaped_char == u't') unescaped_value += u'\t';
+      else if (escaped_char == u'r') unescaped_value += u'\r';
+      else unescaped_value += escaped_char;
+    }
+    return unescaped_value;
+  }
+
+  return QString();
+
+}
+
+// Splits the Exec value into the program and its arguments, with the field codes such as %U removed.
+// Arguments with spaces are quoted, and in them a backslash escapes the next character.
+QStringList DesktopFileExecArguments(const QString &exec) {
+
+  QStringList arguments;
+  QString argument;
+  bool has_argument = false;
+  bool quoted = false;
+  for (qsizetype i = 0; i < exec.size(); ++i) {
+    const QChar c = exec[i];
+    if (quoted) {
+      if (c == u'"') {
+        quoted = false;
+      }
+      else if (c == u'\\' && i + 1 < exec.size()) {
+        argument += exec[++i];
+      }
+      else {
+        argument += c;
+      }
+    }
+    else if (c == u' ' || c == u'\t') {
+      if (has_argument) {
+        arguments << argument;
+        argument.clear();
+        has_argument = false;
+      }
+    }
+    else if (c == u'"') {
+      quoted = true;
+      has_argument = true;
+    }
+    else if (c == u'%') {
+      // The file or directory to show is added depending on the file manager, so the field codes are removed, and %% is a percent sign.
+      if (i + 1 < exec.size() && exec[i + 1] == u'%') {
+        argument += u'%';
+        has_argument = true;
+      }
+      ++i;
+    }
+    else {
+      argument += c;
+      has_argument = true;
+    }
+  }
+  if (has_argument) arguments << argument;
+
+  return arguments;
+
+}
 
 // Returns the program and parameters of the default file manager from its desktop file, or an empty program if it is not found.
 FileManagerCommand DefaultFileManagerCommand() {
@@ -68,12 +169,9 @@ FileManagerCommand DefaultFileManagerCommand() {
   for (const QString &data_dir : data_dirs) {
     const QString desktop_file_path = QStringLiteral("%1/applications/%2").arg(data_dir, desktop_file);
     if (!QFile::exists(desktop_file_path)) continue;
-    QSettings setting(desktop_file_path, QSettings::IniFormat);
-    setting.beginGroup(u"Desktop Entry"_s);
-    if (!setting.contains("Exec"_L1)) continue;
-    // Field codes such as %U are removed, the file or directory to show is added depending on the file manager.
-    static const QRegularExpression regex(u"[%][a-zA-Z]*( |$)"_s, QRegularExpression::CaseInsensitiveOption);
-    QStringList params = setting.value(u"Exec"_s).toString().remove(regex).split(u' ', Qt::SkipEmptyParts);
+    const QString exec = DesktopFileExec(desktop_file_path);
+    if (exec.isNull()) continue;
+    QStringList params = DesktopFileExecArguments(exec);
     // An Exec with only field codes or spaces has no program.
     if (params.isEmpty()) return FileManagerCommand();
     const QString program = params.takeFirst();
@@ -81,12 +179,6 @@ FileManagerCommand DefaultFileManagerCommand() {
   }
 
   return FileManagerCommand();
-
-}
-
-void OpenDirectoryWithDesktopServices(const QString &path) {
-
-  QDesktopServices::openUrl(QUrl::fromLocalFile(path));
 
 }
 
@@ -123,24 +215,41 @@ void OpenInFileManager(const FileManagerCommand &file_manager, const QString &pa
 
 }
 
-}  // namespace
-#endif
+#endif  // defined(Q_OS_UNIX) && !defined(Q_OS_MACOS)
 
 #ifdef Q_OS_MACOS
-// Better than openUrl(dirname(path)) - also highlights file at path
-void RevealFileInFinder(const QString &path) {
-  QProcess::execute(u"/usr/bin/open"_s, QStringList() << u"-R"_s << path);
+// Better than opening the directory, also selects the file.
+// The program is started detached, so the GUI is not blocked while it runs, and the directory is opened instead if it can't be started.
+void RevealFileInFinder(const QString &path, const QString &filename) {
+
+  if (!QProcess::startDetached(u"/usr/bin/open"_s, QStringList() << u"-R"_s << filename)) {
+    qLog(Error) << "Could not reveal" << filename << "in Finder";
+    OpenDirectoryWithDesktopServices(path);
+  }
+
 }
 #endif  // Q_OS_MACOS
 
 #ifdef Q_OS_WIN32
-void ShowFileInExplorer(const QString &path);
-void ShowFileInExplorer(const QString &path) {
-  QProcess::execute(u"explorer.exe"_s, QStringList() << u"/select,"_s << QDir::toNativeSeparators(path));
-}
-#endif
+// The program is started detached, so the GUI is not blocked while it runs, and the directory is opened instead if it can't be started.
+// Only whether it can be started is checked, explorer.exe exits with 1 also when the file is shown.
+void ShowFileInExplorer(const QString &path, const QString &filename) {
 
-void OpenInFileBrowser(const QList<QUrl> &urls) {
+  // Explorer splits its arguments at commas, and QProcess only quotes arguments with spaces, so the path is always quoted, a path on Windows can't contain quotes.
+  QProcess process;
+  process.setProgram(u"explorer.exe"_s);
+  process.setNativeArguments(u"/select,\""_s + QDir::toNativeSeparators(filename) + u'"');
+  if (!process.startDetached()) {
+    qLog(Error) << "Could not show" << filename << "in Explorer";
+    OpenDirectoryWithDesktopServices(path);
+  }
+
+}
+#endif  // Q_OS_WIN32
+
+}  // namespace
+
+void OpenInFileBrowser(const QList<QUrl> &urls, QWidget *parent) {
 
   QMap<QString, QUrl> dirs;
 
@@ -156,14 +265,14 @@ void OpenInFileBrowser(const QList<QUrl> &urls) {
     dirs.insert(directory, url);
   }
 
-  if (dirs.count() > 50) {
-    QMessageBox messagebox(QMessageBox::Critical, QObject::tr("Show in file browser"), QObject::tr("Too many songs selected."));
+  if (dirs.count() > kMaxDirectories) {
+    QMessageBox messagebox(QMessageBox::Critical, QObject::tr("Show in file browser"), QObject::tr("Too many songs selected."), QMessageBox::NoButton, parent);
     messagebox.exec();
     return;
   }
 
-  if (dirs.count() > 5) {
-    QMessageBox messagebox(QMessageBox::Information, QObject::tr("Show in file browser"), QObject::tr("%1 songs in %2 different directories selected, are you sure you want to open them all?").arg(urls.count()).arg(dirs.count()), QMessageBox::Open|QMessageBox::Cancel);
+  if (dirs.count() > kConfirmDirectories) {
+    QMessageBox messagebox(QMessageBox::Information, QObject::tr("Show in file browser"), QObject::tr("%1 songs in %2 different directories selected, are you sure you want to open them all?").arg(urls.count()).arg(dirs.count()), QMessageBox::Open|QMessageBox::Cancel, parent);
     messagebox.setTextFormat(Qt::RichText);
     int result = messagebox.exec();
     switch (result) {
@@ -188,9 +297,9 @@ void OpenInFileBrowser(const QList<QUrl> &urls) {
     OpenInFileManager(file_manager, i.key(), i.value());
 #elif defined(Q_OS_MACOS)
     // Revealing multiple files in the finder only opens one window, so it also makes sense to reveal at most one per directory
-    RevealFileInFinder(i.value().toLocalFile());
+    RevealFileInFinder(i.key(), i.value().toLocalFile());
 #elif defined(Q_OS_WIN32)
-    ShowFileInExplorer(i.value().toLocalFile());
+    ShowFileInExplorer(i.key(), i.value().toLocalFile());
 #endif
   }
 
