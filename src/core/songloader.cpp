@@ -49,6 +49,7 @@
 #include "includes/shared_ptr.h"
 #include "utilities/strutils.h"
 #include "core/logging.h"
+#include "core/settings.h"
 #include "core/signalchecker.h"
 #include "core/song.h"
 #include "core/database.h"
@@ -59,6 +60,7 @@
 #include "playlistparsers/cueparser.h"
 #include "playlistparsers/parserbase.h"
 #include "playlistparsers/playlistparser.h"
+#include "constants/backendsettings.h"
 
 #ifdef HAVE_AUDIOCD
 #  include "device/cddasongloader.h"
@@ -361,9 +363,13 @@ SongLoader::Result SongLoader::LoadLocalAsync(const QString &filename) {
   }
 
   // Check if it's a CUE file
+  // The CUE sheet can be of another file, like the CUE sheet of a ripped WAV file next to the file converted to FLAC, then the file itself is loaded, without the errors of the CUE sheet.
   const QString matching_cue = CueParser::FindCueFilename(filename);
   if (QFile::exists(matching_cue)) {
-    return LoadCueSheet(filename, matching_cue, songs_, true, true);
+    SongList cue_songs;
+    if (LoadCueSheet(filename, matching_cue, cue_songs, false, false) == Result::Success && std::any_of(cue_songs.constBegin(), cue_songs.constEnd(), [&fileinfo](const Song &song) { return QFileInfo(song.url().toLocalFile()) == fileinfo; })) {
+      return LoadCueSheet(filename, matching_cue, songs_, true, true);
+    }
   }
 
   // Assume it's just a normal file
@@ -609,8 +615,6 @@ SongLoader::Result SongLoader::LoadRemote() {
   // Otherwise wait to get 512 bytes of data and do magic on it - if the magic fails then we don't know what it is so return failure.
   // If the magic succeeds then we know for sure it's a playlist - so read the rest of the file, parse the playlist and return success.
 
-  ScheduleTimeoutAsync();
-
   // Create the pipeline - it gets unreffed if it goes out of scope
   SharedPtr<GstElement> pipeline(gst_pipeline_new(nullptr), std::bind(&gst_object_unref, std::placeholders::_1));
 
@@ -622,7 +626,14 @@ SongLoader::Result SongLoader::LoadRemote() {
   }
   gst_bin_add(GST_BIN(&*pipeline), source);
 
-  g_object_set(source, "ssl-strict", FALSE, nullptr);
+  // The certificate is checked like for playback, when strict SSL is enabled in the backend settings.
+  if (g_object_class_find_property(G_OBJECT_GET_CLASS(source), "ssl-strict")) {
+    Settings s;
+    s.beginGroup(BackendSettings::kSettingsGroup);
+    const bool strict_ssl = s.value(BackendSettings::kStrictSSL, BackendSettings::kDefaultStrictSSL).toBool();
+    s.endGroup();
+    g_object_set(source, "ssl-strict", strict_ssl ? TRUE : FALSE, nullptr);
+  }
 
   // Create the other elements and link them up
   GstElement *typefind = gst_element_factory_make("typefind", nullptr);
@@ -662,6 +673,9 @@ SongLoader::Result SongLoader::LoadRemote() {
 
   QEventLoop loop;
   QObject::connect(this, &SongLoader::LoadRemoteFinished, &loop, &QEventLoop::quit);
+
+  // The timeout is started when nothing can fail before waiting anymore, and before the pipeline is started, since the pipeline can finish right away, which stops the timeout.
+  ScheduleTimeoutAsync();
 
   pipeline_ = pipeline;
   gst_element_set_state(&*pipeline, GST_STATE_PLAYING);

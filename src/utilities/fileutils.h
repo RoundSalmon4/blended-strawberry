@@ -37,18 +37,27 @@ namespace Utilities {
 QByteArray ReadDataFromFile(const QString &filename);
 bool Copy(QIODevice *source, QIODevice *destination);
 bool CopyRecursive(const QString &source, const QString &destination);
-bool RemoveRecursive(const QString &path);
-// Removes a temporary file, also when it's read-only, which can't be removed on Windows without making it writable, returns true when the file is gone.
-bool RemoveTemporaryFile(const QString &filename);
+// Removes the directory with everything in it, also read-only files and directories, links are removed, not followed.
+bool RemoveRecursive(const QString &path, QString &error);
+// Removes the file, also when it's read-only, which can't be removed on Windows without making it writable, returns true when the file is gone.
+// A link or shortcut is removed, not the file it links to.
+// A locked file, or a file in a locked directory, is not unlocked, the error says it's locked.
+bool RemoveFileAlsoReadOnly(const QString &filename, QString &error);
+bool RemoveFileAlsoReadOnly(const QString &filename);
 // Returns the permissions of the file, to give a copy of the file the same permissions, or nothing when the file can't be read, for example when it was removed.
 // The permissions for the current user are left out, they're from what the user can do with the file, like writing a read-only file as root, but setting them sets the permissions of the owner.
 std::optional<QFileDevice::Permissions> FilePermissions(const QString &filename);
-// Returns the permissions of the open file, on Unix they're read from the open file itself, so they're the permissions of the file that is read, also when it's removed or replaced.
-QFileDevice::Permissions FilePermissions(const QFileDevice &file);
+// Returns the permissions of the open file, like the overload with the filename, or nothing when they can't be read.
+// On Unix they're only read from the open file itself, so they're the permissions of the file that is read, also when it's removed or replaced by another file.
+std::optional<QFileDevice::Permissions> FilePermissions(const QFileDevice &file);
 // Returns true when the path is on a GVFS FUSE mount (GNOME's virtual filesystem, e.g. /run/user/<uid>/gvfs/... or the older ~/.gvfs/...).
 // Those mounts expose backends such as sftp, smb and mtp that do not support random, in-place writes; the whole file has to be rewritten instead.
 // Ordinary FUSE filesystems like sshfs do support in-place writes.
 bool FilenameOnGVFS(const QString &filename);
+// Returns true when the filename is a device name Windows reserves, also with an extension, like "CON" or "com1.txt", including the superscript digits ¹, ² and ³ after COM and LPT.
+bool IsWindowsReservedFilename(const QString &filename);
+// Removes the leading whitespace and dots, a filename starting with a dot is a hidden file, and a name of only dots like ".." points to another directory.
+QString RemoveInvalidFilenamePrefix(QString filename);
 bool CopyFileContents(const QString &source, const QString &destination);
 // Copies the contents of the open source file to the open destination file, and writes it to the storage, so write errors are reported, also the deferred ones.
 bool CopyFileContents(QFile *source_file, QFile *destination_file);
@@ -66,6 +75,8 @@ QByteArray DirectoryKey(const QString &directory);
 // Returns true when the existing file or directory is inside the existing directory, but not the directory itself.
 // The path is resolved first, then its parent directories are compared with the directory by their keys from DirectoryKey(), or with IsSameDirectory() when they have no key.
 bool PathIsInsideDirectory(const QString &path, const QString &directory);
+// Returns true when the existing path is the existing directory, or inside it, like IsSameDirectory() or PathIsInsideDirectory(), but the directory is only read once.
+bool PathIsSameOrInsideDirectory(const QString &path, const QString &directory);
 
 // Returns true when both files exist and have the same contents.
 bool FilesHaveSameContents(const QString &filename1, const QString &filename2);

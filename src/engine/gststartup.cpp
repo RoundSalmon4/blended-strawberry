@@ -20,6 +20,7 @@
 #include "config.h"
 
 #include <cstring>
+#include <iostream>
 #include <glib.h>
 
 #include <gst/gst.h>
@@ -41,16 +42,32 @@
 #  include "gstfastspectrumplugin.h"
 #endif
 
+#ifdef HAVE_CHROMAPRINT
+#  include "chromaprinter.h"
+#endif
+
 #include "gststartup.h"
 
 using namespace Qt::Literals::StringLiterals;
 
 namespace GstStartup {
 
-void Initialize() {
+bool Initialize(QString &error) {
 
-  gst_init(nullptr, nullptr);
+  // gst_init() exits the application when GStreamer can't be initialized, without a message the user can see.
+  GError *gerror = nullptr;
+  if (!gst_init_check(nullptr, nullptr, &gerror)) {
+    error = gerror ? QString::fromUtf8(gerror->message) : u"Unknown error"_s;
+    if (gerror) g_error_free(gerror);
+    return false;
+  }
   gst_pb_utils_init();
+
+  // GLib thread pools take the scheduling settings of the thread which creates the first of them, and GStreamer creates its thread pool for the streaming threads with the first task.
+  // A task is created here on the main thread, otherwise the pool could be created on the moodbar or waveform thread, which run with the idle priority, and the streaming threads for playback would get it too.
+  // With GLib before 2.75.3, the threads are created by the thread which starts the task, and only the scheduling settings of the main thread are set on them, which an unprivileged thread with the idle priority can't do, so the background pipelines get their own threads instead, see GstSetBackgroundTaskPool().
+  GstTask *task = gst_task_new([](gpointer user_data) { Q_UNUSED(user_data) }, nullptr, nullptr);
+  gst_object_unref(task);
 
 #ifdef HAVE_GSTFASTSPECTRUM
   gst_strawberry_fastspectrum_register_static();
@@ -75,6 +92,8 @@ void Initialize() {
     }
   }
 #endif
+
+  return true;
 
 }
 
@@ -172,6 +191,27 @@ void SetHTTPEnvironment() {
   }
 
   qLog(Debug) << "SOUP_FORCE_HTTP1:" << (qEnvironmentVariableIsSet("SOUP_FORCE_HTTP1") ? "ON" : "OFF");
+
+}
+
+bool CreateFingerprint(const QString &filename) {
+
+#ifdef HAVE_CHROMAPRINT
+  QString error;
+  if (!Initialize(error)) {
+    qLog(Error) << "Could not initialize GStreamer:" << error;
+    return false;
+  }
+  Chromaprinter chromaprinter(filename);
+  const QString fingerprint = chromaprinter.CreateFingerprint();
+  if (fingerprint.isEmpty()) return false;
+  std::cout << fingerprint.toLocal8Bit().constData() << std::endl;
+  return true;
+#else
+  Q_UNUSED(filename)
+  qLog(Error) << "Strawberry was built without Chromaprint, fingerprints can't be created.";
+  return false;
+#endif
 
 }
 

@@ -215,12 +215,12 @@ class CollectionWatcher : public QObject {
   static bool FindSongsByPath(const QHash<QString, SongList> &songs_by_path, const QString &path, const QSet<QString> &files_on_disk, SongList &songs_out);
   bool FindSongsByFingerprint(const QString &file, const QString &fingerprint, SongList &songs_out);
   static bool FindSongsByFingerprint(const QString &file, const SongList &songs, const QString &fingerprint, SongList &songs_out);
-  inline static QString NoExtensionPart(const QString &fileName);
   inline static QString ExtensionPart(const QString &fileName);
   inline static QString DirectoryPart(const QString &fileName);
   QString PickBestArt(const QStringList &art_automatic_list);
   QUrl ArtForSong(const QString &path, QMap<QString, QStringList> &art_automatic_list);
-  static qint64 ArtAutomaticMtime(const QUrl &art_automatic);
+  // Returns the modification time of the cover file, art_automatic_mtimes has the times which were already read while scanning the directory, since the songs of a directory usually have the same cover.
+  static qint64 ArtAutomaticMtime(const QUrl &art_automatic, QHash<QString, qint64> &art_automatic_mtimes);
   void AddWatch(const CollectionDirectory &dir, const QString &path);
   void RemoveWatch(const CollectionDirectory &dir, const CollectionSubdirectory &subdir);
   void RemoveWatchedPath(const CollectionDirectory &dir, const QString &path);
@@ -255,13 +255,13 @@ class CollectionWatcher : public QObject {
   static int CueSheetPriority(const QString &media_file, const QString &cue_filename, QHash<QString, QStringList> &directory_entries);
 
   // Updates the sections of a cue associated and altered (according to mtime) media file during a scan.
-  void UpdateCueAssociatedSongs(const QString &fingerprint, const SongList &cue_songs, const QUrl &art_automatic, const SongList &old_cue_songs, ScanTransaction &t) const;
+  void UpdateCueAssociatedSongs(const QString &fingerprint, const SongList &cue_songs, const QUrl &art_automatic, const SongList &old_cue_songs, QHash<QString, qint64> &art_automatic_mtimes, ScanTransaction &t) const;
   // Updates the songs of the media file in the collection with the CUE songs of the CUE sheet, and retires the songs which are not used anymore.
-  void UpdateCueSongs(const QString &fingerprint, const SongList &cue_songs, const QUrl &art_automatic, const QString &cue_file, const SongList &matching_songs, ScanTransaction &t) const;
+  void UpdateCueSongs(const QString &fingerprint, const SongList &cue_songs, const QUrl &art_automatic, const QString &cue_file, const SongList &matching_songs, QHash<QString, qint64> &art_automatic_mtimes, ScanTransaction &t) const;
   // Marks the CUE songs of a media file unavailable while its CUE sheet can't be read, and adds or updates a song for the whole media file.
-  void UseMediaFileWhileCueSheetUnreadable(const QString &file, const QFileInfo &fileinfo, const SongList &cue_songs_in_db, const SongList &file_songs_in_db, const QUrl &art_automatic, const QString &lrc_file, ScanTransaction &t);
+  void UseMediaFileWhileCueSheetUnreadable(const QString &file, const QFileInfo &fileinfo, const SongList &cue_songs_in_db, const SongList &file_songs_in_db, const QUrl &art_automatic, const QString &lrc_file, QHash<QString, qint64> &art_automatic_mtimes, ScanTransaction &t);
   // Updates a single non-cue associated and altered (according to mtime) song during a scan.
-  bool UpdateNonCueAssociatedSong(const QString &file, const QString &fingerprint, const SongList &matching_songs, const QUrl &art_automatic, const QString &lrc_file, const bool cue_deleted, ScanTransaction &t);
+  bool UpdateNonCueAssociatedSong(const QString &file, const QString &fingerprint, const SongList &matching_songs, const QUrl &art_automatic, const QString &lrc_file, const bool cue_deleted, QHash<QString, qint64> &art_automatic_mtimes, ScanTransaction &t);
   // Scans a single media file that's present on the disk but not yet in the collection.
   // It may result in a multiple files added to the collection when the media file has many sections (like a CUE related media file).
   SongList ScanNewFile(const QString &file, const QString &fingerprint, const SongList &cue_songs, const QString &lrc_file) const;
@@ -324,12 +324,10 @@ class CollectionWatcher : public QObject {
   qint64 last_scan_time_;
 };
 
-inline QString CollectionWatcher::NoExtensionPart(const QString &fileName) {
-  return fileName.contains(u'.') ? fileName.section(u'.', 0, -2) : QLatin1String("");
-}
-// Thanks Amarok
+// Only the filename is used, a dot in a directory name is not an extension.
 inline QString CollectionWatcher::ExtensionPart(const QString &fileName) {
-  return fileName.contains(u'.') ? fileName.mid(fileName.lastIndexOf(u'.') + 1).toLower() : QLatin1String("");
+  const QString name = fileName.section(u'/', -1, -1);
+  return name.contains(u'.') ? name.mid(name.lastIndexOf(u'.') + 1).toLower() : QLatin1String("");
 }
 inline QString CollectionWatcher::DirectoryPart(const QString &fileName) {
   return fileName.section(u'/', 0, -2);

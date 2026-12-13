@@ -20,6 +20,8 @@
 #ifndef GSTSTARTUP_H
 #define GSTSTARTUP_H
 
+#include <QString>
+
 namespace GstStartup {
 
 // Sets the environment for GStreamer, GIO and libsoup, call it before QApplication is constructed, while no other threads are running, since they can read the environment while it's changed.
@@ -27,7 +29,10 @@ void SetEnvironment();
 void SetHTTPEnvironment();
 
 // Initializes GStreamer, call SetEnvironment() first.
-void Initialize();
+bool Initialize(QString &error);
+
+// Initializes GStreamer and writes the fingerprint of the file to the standard output, for the --create-fingerprint commandline option, call SetEnvironment() first.
+bool CreateFingerprint(const QString &filename);
 
 }  // namespace GstStartup
 

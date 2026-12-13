@@ -55,6 +55,7 @@
 #include "utilities/imageutils.h"
 #include "utilities/textencodingutils.h"
 #include "utilities/fileutils.h"
+#include "utilities/strutils.h"
 #include "utilities/lrcutils.h"
 #include "constants/timeconstants.h"
 #include "constants/filesystemconstants.h"
@@ -700,6 +701,8 @@ void CollectionWatcher::ScanSubdirectory(const CollectionDirectory &dir, const Q
   }
 
   QMap<QString, QStringList> album_art;
+  // The modification times of the covers, which are read once for all the songs in the directory.
+  QHash<QString, qint64> art_automatic_mtimes;
   QMap<QString, QString> lrc_files;
   QStringList cue_files;
   // The media files found in the directory, not changed after listing the directory.
@@ -750,7 +753,7 @@ void CollectionWatcher::ScanSubdirectory(const CollectionDirectory &dir, const Q
         const QString dir_part = DirectoryPart(child_filepath);
         if (ext_part == "lrc"_L1) {
           // Synchronized lyrics for the media file with the same name, they are read together with the song.
-          lrc_files.insert(NoExtensionPart(child_filepath), child_filepath);
+          lrc_files.insert(Utilities::PathWithoutFilenameExtension(child_filepath), child_filepath);
           t.AddToProgress(1);
         }
         else if (ext_part == "cue"_L1) {
@@ -903,7 +906,7 @@ void CollectionWatcher::ScanSubdirectory(const CollectionDirectory &dir, const Q
       // The CUE sheet of the songs exists, but can't be read, mark the CUE songs unavailable, and use a song for the whole media file until it can be read again.
       // When another CUE sheet which can be read has songs for the media file, that's used instead.
       if (!old_cue.isEmpty() && unreadable_cue_sheets.contains(PathKey(old_cue)) && (new_cue.isEmpty() || PathKey(new_cue) == PathKey(old_cue))) {
-        UseMediaFileWhileCueSheetUnreadable(file, fileinfo, cue_songs_in_db, file_songs_in_db, ArtForSong(file, album_art), lrc_files.value(NoExtensionPart(file)), t);
+        UseMediaFileWhileCueSheetUnreadable(file, fileinfo, cue_songs_in_db, file_songs_in_db, ArtForSong(file, album_art), lrc_files.value(Utilities::PathWithoutFilenameExtension(file)), art_automatic_mtimes, t);
         valid_files_on_disk.insert(file);
         t.AddToProgress(1);
         continue;
@@ -930,7 +933,7 @@ void CollectionWatcher::ScanSubdirectory(const CollectionDirectory &dir, const Q
       const bool cue_songs_unavailable = new_cue_mtime != 0 && !file_song_available && !cue_song_available;
 
       // LRC file with synchronized lyrics (if any), only used for media files without a CUE sheet.
-      const QString lrc_file = new_cue_mtime == 0 ? lrc_files.value(NoExtensionPart(file)) : QString();
+      const QString lrc_file = new_cue_mtime == 0 ? lrc_files.value(Utilities::PathWithoutFilenameExtension(file)) : QString();
       const qint64 lrc_mtime = Utilities::FileMtimeMsec(lrc_file);
 
       // Watch out for CUE songs which have their mtime equal to std::max(media_file_mtime, cue_sheet_mtime)
@@ -940,7 +943,7 @@ void CollectionWatcher::ScanSubdirectory(const CollectionDirectory &dir, const Q
 
       // Also want to look to see whether the album art has changed, the cover file's mtime is stored separately like for LRC files, so a cover file replaced with the same name is detected too.
       const QUrl art_automatic = ArtForSong(file, album_art);
-      if (matching_song.art_automatic() != art_automatic || (!matching_song.art_automatic().isEmpty() && !matching_song.art_automatic_is_valid()) || matching_song.art_automatic_mtime() != ArtAutomaticMtime(art_automatic)) {
+      if (matching_song.art_automatic() != art_automatic || (!matching_song.art_automatic().isEmpty() && !matching_song.art_automatic_is_valid()) || matching_song.art_automatic_mtime() != ArtAutomaticMtime(art_automatic, art_automatic_mtimes)) {
         changed = true;
       }
 
@@ -988,7 +991,7 @@ void CollectionWatcher::ScanSubdirectory(const CollectionDirectory &dir, const Q
 #endif
 
         if (new_cue.isEmpty() || new_cue_mtime == 0) {  // If no CUE or it's about to lose it.
-          if (!UpdateNonCueAssociatedSong(file, fingerprint, matching_songs, art_automatic, lrc_file, cue_deleted, t)) {
+          if (!UpdateNonCueAssociatedSong(file, fingerprint, matching_songs, art_automatic, lrc_file, cue_deleted, art_automatic_mtimes, t)) {
             file_valid = false;
           }
         }
@@ -997,12 +1000,12 @@ void CollectionWatcher::ScanSubdirectory(const CollectionDirectory &dir, const Q
           // When the CUE sheet can't be read now, it's handled on the next scan.
           if (LoadCueSongs(file, new_cue, path, loaded_cue_sheets, unreadable_cue_sheets, t.directory_entries_, cue_songs)) {
             if (cue_songs.isEmpty()) {  // The CUE sheet has no valid songs for the media file.
-              if (!UpdateNonCueAssociatedSong(file, fingerprint, matching_songs, art_automatic, lrc_files.value(NoExtensionPart(file)), !cue_songs_in_db.isEmpty(), t)) {
+              if (!UpdateNonCueAssociatedSong(file, fingerprint, matching_songs, art_automatic, lrc_files.value(Utilities::PathWithoutFilenameExtension(file)), !cue_songs_in_db.isEmpty(), art_automatic_mtimes, t)) {
                 file_valid = false;
               }
             }
             else {
-              UpdateCueSongs(fingerprint, cue_songs, art_automatic, new_cue, matching_songs, t);
+              UpdateCueSongs(fingerprint, cue_songs, art_automatic, new_cue, matching_songs, art_automatic_mtimes, t);
             }
           }
         }
@@ -1049,7 +1052,7 @@ void CollectionWatcher::ScanSubdirectory(const CollectionDirectory &dir, const Q
         const QUrl art_automatic = ArtForSong(file, album_art);
 
         if (new_cue.isEmpty() || new_cue_mtime == 0) {  // If no CUE or it's about to lose it.
-          if (!UpdateNonCueAssociatedSong(file, fingerprint, matching_songs, art_automatic, lrc_files.value(NoExtensionPart(file)), matching_songs_has_cue && new_cue_mtime == 0, t)) {
+          if (!UpdateNonCueAssociatedSong(file, fingerprint, matching_songs, art_automatic, lrc_files.value(Utilities::PathWithoutFilenameExtension(file)), matching_songs_has_cue && new_cue_mtime == 0, art_automatic_mtimes, t)) {
             file_valid = false;
           }
         }
@@ -1058,12 +1061,12 @@ void CollectionWatcher::ScanSubdirectory(const CollectionDirectory &dir, const Q
           // When the CUE sheet can't be read, the songs are kept.
           if (LoadCueSongs(file, new_cue, path, loaded_cue_sheets, unreadable_cue_sheets, t.directory_entries_, cue_songs)) {
             if (cue_songs.isEmpty()) {  // The CUE sheet has no valid songs for the media file.
-              if (!UpdateNonCueAssociatedSong(file, fingerprint, matching_songs, art_automatic, lrc_files.value(NoExtensionPart(file)), matching_songs_has_cue, t)) {
+              if (!UpdateNonCueAssociatedSong(file, fingerprint, matching_songs, art_automatic, lrc_files.value(Utilities::PathWithoutFilenameExtension(file)), matching_songs_has_cue, art_automatic_mtimes, t)) {
                 file_valid = false;
               }
             }
             else {
-              UpdateCueSongs(fingerprint, cue_songs, art_automatic, new_cue, matching_songs, t);
+              UpdateCueSongs(fingerprint, cue_songs, art_automatic, new_cue, matching_songs, art_automatic_mtimes, t);
             }
           }
         }
@@ -1077,7 +1080,7 @@ void CollectionWatcher::ScanSubdirectory(const CollectionDirectory &dir, const Q
           cue_songs.clear();
         }
 
-        const SongList songs = ScanNewFile(file, fingerprint, cue_songs, lrc_files.value(NoExtensionPart(file)));
+        const SongList songs = ScanNewFile(file, fingerprint, cue_songs, lrc_files.value(Utilities::PathWithoutFilenameExtension(file)));
         if (songs.isEmpty()) {
           t.AddToProgress(1);
           continue;
@@ -1089,7 +1092,7 @@ void CollectionWatcher::ScanSubdirectory(const CollectionDirectory &dir, const Q
         for (Song song : songs) {
           song.set_directory_id(t.dir_id());
           if (song.art_automatic().isEmpty()) song.set_art_automatic(art_automatic);
-          song.set_art_automatic_mtime(ArtAutomaticMtime(song.art_automatic()));
+          song.set_art_automatic_mtime(ArtAutomaticMtime(song.art_automatic(), art_automatic_mtimes));
           t.new_songs << song;
         }
       }
@@ -1150,7 +1153,7 @@ bool CollectionWatcher::IsLinkToParentDirectory(const QFileInfo &fileinfo) {
   if (target_key.isEmpty()) {
     QString path = QDir::cleanPath(fileinfo.absolutePath());
     while (true) {
-      if (Utilities::IsSameDirectory(path, target_path) || Utilities::PathIsInsideDirectory(path, target_path)) return true;
+      if (Utilities::PathIsSameOrInsideDirectory(path, target_path)) return true;
       const QString parent_path = QFileInfo(path).path();
       if (parent_path == path) break;
       path = parent_path;
@@ -1323,7 +1326,7 @@ int CollectionWatcher::CueSheetPriority(const QString &media_file, const QString
   };
 
   const QString media_filename = media_fileinfo.fileName();
-  const QString media_basename = media_filename.section(u'.', 0, -2);
+  const QString media_basename = Utilities::PathWithoutFilenameExtension(media_filename);
   if (cue_stem == media_filename) return 0;
   if (named_after(media_filename)) return 1;
   if (cue_stem == media_basename) return 2;
@@ -1374,6 +1377,7 @@ void CollectionWatcher::UpdateCueAssociatedSongs(const QString &fingerprint,
                                                  const SongList &cue_songs,
                                                  const QUrl &art_automatic,
                                                  const SongList &old_cue_songs,
+                                                 QHash<QString, qint64> &art_automatic_mtimes,
                                                  ScanTransaction &t) const {
 
   QHash<quint64, Song> sections_map;
@@ -1393,7 +1397,7 @@ void CollectionWatcher::UpdateCueAssociatedSongs(const QString &fingerprint,
       const Song matching_cue_song = sections_map[static_cast<quint64>(new_cue_song.beginning_nanosec())];
       new_cue_song.set_id(matching_cue_song.id());
       new_cue_song.set_art_automatic(art_automatic);
-      new_cue_song.set_art_automatic_mtime(ArtAutomaticMtime(art_automatic));
+      new_cue_song.set_art_automatic_mtime(ArtAutomaticMtime(art_automatic, art_automatic_mtimes));
       new_cue_song.MergeUserSetData(matching_cue_song, true, true);
       SetLyricsFromStorage(new_cue_song, matching_cue_song, QString());
       AddChangedSong(matching_cue_song, new_cue_song, t);
@@ -1401,7 +1405,7 @@ void CollectionWatcher::UpdateCueAssociatedSongs(const QString &fingerprint,
     }
     else {  // A new section, the album art is set like for new songs in the initial scan.
       if (new_cue_song.art_automatic().isEmpty()) new_cue_song.set_art_automatic(art_automatic);
-      new_cue_song.set_art_automatic_mtime(ArtAutomaticMtime(new_cue_song.art_automatic()));
+      new_cue_song.set_art_automatic_mtime(ArtAutomaticMtime(new_cue_song.art_automatic(), art_automatic_mtimes));
       t.new_songs << new_cue_song;
     }
   }
@@ -1415,7 +1419,7 @@ void CollectionWatcher::UpdateCueAssociatedSongs(const QString &fingerprint,
 
 }
 
-void CollectionWatcher::UpdateCueSongs(const QString &fingerprint, const SongList &cue_songs, const QUrl &art_automatic, const QString &cue_file, const SongList &matching_songs, ScanTransaction &t) const {
+void CollectionWatcher::UpdateCueSongs(const QString &fingerprint, const SongList &cue_songs, const QUrl &art_automatic, const QString &cue_file, const SongList &matching_songs, QHash<QString, qint64> &art_automatic_mtimes, ScanTransaction &t) const {
 
   // The songs to update with the CUE songs, by their position, only CUE songs, the song for the whole media file is never used for a CUE song, so new CUE songs are added as new songs.
   // The unavailable CUE songs of the previous CUE sheet, for example when the media file was restored with a renamed CUE sheet, when the CUE sheet was renamed while it couldn't be read, or when the media file was moved and found by fingerprint after the old location was scanned.
@@ -1454,7 +1458,7 @@ void CollectionWatcher::UpdateCueSongs(const QString &fingerprint, const SongLis
   // They are used for positions which the other songs don't have, for example when the kept CUE songs of this CUE sheet are only some of its songs, since another CUE sheet was used for some of them.
   const SongList old_songs = unavailable_other_cue_songs.value(previous_cue_key) + available_other_cue_songs + cue_file_songs;
 
-  UpdateCueAssociatedSongs(fingerprint, cue_songs, art_automatic, old_songs, t);
+  UpdateCueAssociatedSongs(fingerprint, cue_songs, art_automatic, old_songs, art_automatic_mtimes, t);
 
   // The other available songs are not used anymore, for example the song for the whole media file, which is marked unavailable or deleted.
   QSet<int> old_song_ids;
@@ -1469,7 +1473,7 @@ void CollectionWatcher::UpdateCueSongs(const QString &fingerprint, const SongLis
 
 }
 
-void CollectionWatcher::UseMediaFileWhileCueSheetUnreadable(const QString &file, const QFileInfo &fileinfo, const SongList &cue_songs_in_db, const SongList &file_songs_in_db, const QUrl &art_automatic, const QString &lrc_file, ScanTransaction &t) {
+void CollectionWatcher::UseMediaFileWhileCueSheetUnreadable(const QString &file, const QFileInfo &fileinfo, const SongList &cue_songs_in_db, const SongList &file_songs_in_db, const QUrl &art_automatic, const QString &lrc_file, QHash<QString, qint64> &art_automatic_mtimes, ScanTransaction &t) {
 
   // Mark the CUE songs unavailable, they are restored when the CUE sheet can be read again.
   bool cue_songs_available = false;
@@ -1487,7 +1491,7 @@ void CollectionWatcher::UseMediaFileWhileCueSheetUnreadable(const QString &file,
   const Song file_song_in_db = file_songs_in_db.isEmpty() ? Song() : file_songs_in_db.first();
   if (file_song_in_db.is_valid() && !t.ignores_mtime() && !file_song_in_db.unavailable() && file_song_in_db.mtime() == fileinfo.lastModified().toSecsSinceEpoch()) {
     const bool changed_lrc = file_song_in_db.lrc_mtime() != Utilities::FileMtimeMsec(lrc_file);
-    const bool changed_art = file_song_in_db.art_automatic() != art_automatic || (!file_song_in_db.art_automatic().isEmpty() && !file_song_in_db.art_automatic_is_valid()) || file_song_in_db.art_automatic_mtime() != ArtAutomaticMtime(art_automatic);
+    const bool changed_art = file_song_in_db.art_automatic() != art_automatic || (!file_song_in_db.art_automatic().isEmpty() && !file_song_in_db.art_automatic_is_valid()) || file_song_in_db.art_automatic_mtime() != ArtAutomaticMtime(art_automatic, art_automatic_mtimes);
     bool missing_fingerprint = false;
     bool missing_loudness_characteristics = false;
 #ifdef HAVE_SONGTRACKING
@@ -1514,7 +1518,7 @@ void CollectionWatcher::UseMediaFileWhileCueSheetUnreadable(const QString &file,
 
   if (file_song_in_db.is_valid()) {
     // The media file can't be read either, retire the song for the whole media file, like the normal scan does.
-    if (!UpdateNonCueAssociatedSong(file, fingerprint, file_songs_in_db, art_automatic, lrc_file, false, t)) {
+    if (!UpdateNonCueAssociatedSong(file, fingerprint, file_songs_in_db, art_automatic, lrc_file, false, art_automatic_mtimes, t)) {
       for (const Song &file_song : file_songs_in_db) {
         if (!file_song.unavailable()) {
           t.deleted_songs << file_song;
@@ -1529,7 +1533,7 @@ void CollectionWatcher::UseMediaFileWhileCueSheetUnreadable(const QString &file,
   for (Song song : songs) {
     song.set_directory_id(t.dir_id());
     if (song.art_automatic().isEmpty()) song.set_art_automatic(art_automatic);
-    song.set_art_automatic_mtime(ArtAutomaticMtime(song.art_automatic()));
+    song.set_art_automatic_mtime(ArtAutomaticMtime(song.art_automatic(), art_automatic_mtimes));
     t.new_songs << song;
   }
 
@@ -1541,6 +1545,7 @@ bool CollectionWatcher::UpdateNonCueAssociatedSong(const QString &file,
                                                    const QUrl &art_automatic,
                                                    const QString &lrc_file,
                                                    const bool cue_deleted,
+                                                   QHash<QString, qint64> &art_automatic_mtimes,
                                                    ScanTransaction &t) {
 
   // The song for the whole media file, a CUE song is never used for it, so when the CUE sheet is deleted, the media file is added as a new song, unless there already is a song for the whole media file, for example from when the CUE sheet couldn't be read.
@@ -1570,7 +1575,7 @@ bool CollectionWatcher::UpdateNonCueAssociatedSong(const QString &file,
     PerformEBUR128Analysis(song_on_disk);
     song_on_disk.set_fingerprint(fingerprint);
     song_on_disk.set_art_automatic(art_automatic);
-    song_on_disk.set_art_automatic_mtime(ArtAutomaticMtime(art_automatic));
+    song_on_disk.set_art_automatic_mtime(ArtAutomaticMtime(art_automatic, art_automatic_mtimes));
     SetLyricsFromStorage(song_on_disk, matching_song, lrc_file);
     if (matching_song.is_valid()) {
       song_on_disk.MergeUserSetData(matching_song, !overwrite_playcount_, !overwrite_rating_);
@@ -2098,9 +2103,17 @@ QString CollectionWatcher::PickBestArt(const QStringList &art_automatic_list) {
 
 }
 
-qint64 CollectionWatcher::ArtAutomaticMtime(const QUrl &art_automatic) {
+qint64 CollectionWatcher::ArtAutomaticMtime(const QUrl &art_automatic, QHash<QString, qint64> &art_automatic_mtimes) {
 
-  return art_automatic.isLocalFile() ? Utilities::FileMtimeMsec(art_automatic.toLocalFile()) : 0;
+  if (!art_automatic.isLocalFile()) return 0;
+
+  const QString filename = art_automatic.toLocalFile();
+  QHash<QString, qint64>::const_iterator it = art_automatic_mtimes.constFind(filename);
+  if (it == art_automatic_mtimes.cend()) {
+    it = art_automatic_mtimes.insert(filename, Utilities::FileMtimeMsec(filename));
+  }
+
+  return it.value();
 
 }
 

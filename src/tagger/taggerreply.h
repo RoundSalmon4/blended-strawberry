@@ -27,7 +27,7 @@
 
 #include "taggerresult.h"
 
-class TaggerReply : public QObject {
+class TaggerReply : public QObject, public QEnableSharedFromThis<TaggerReply> {
   Q_OBJECT
 
  public:
@@ -54,7 +54,7 @@ class TaggerReply : public QObject {
   bool success() const { return result_.success(); }
   QString error() const { return result_.error_string(); }
 
-  virtual void Finish();
+  void Finish();
 
  Q_SIGNALS:
   void Finished(const QString &filename, const TaggerResult &result);
@@ -66,6 +66,10 @@ class TaggerReply : public QObject {
   const QString filename_;
   bool finished_;
   TaggerResult result_;
+
+ private:
+  // Keeps the reply until it has emitted Finished.
+  QSharedPointer<TaggerReply> self_;
 };
 
 using TaggerReplyPtr = QSharedPointer<TaggerReply>;

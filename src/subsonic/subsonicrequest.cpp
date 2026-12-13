@@ -47,6 +47,7 @@
 #include "core/networktimeouts.h"
 #include "utilities/strutils.h"
 #include "utilities/imageutils.h"
+#include "utilities/mimeutils.h"
 #include "utilities/coverutils.h"
 #include "constants/timeconstants.h"
 #include "subsonicservice.h"
@@ -526,6 +527,11 @@ QString SubsonicRequest::ParseSong(Song &song, const QJsonObject &json_object, c
     }
   }
 
+  QString file_suffix;
+  if (json_object.contains("suffix"_L1)) {
+    file_suffix = json_object["suffix"_L1].toString();
+  }
+
   QString mimetype;
   if (json_object.contains("contentType"_L1)) {
     mimetype = json_object["contentType"_L1].toString();
@@ -604,8 +610,12 @@ QString SubsonicRequest::ParseSong(Song &song, const QJsonObject &json_object, c
     }
   }
 
-  Song::FileType filetype(Song::FileType::Stream);
-  if (!mimetype.isEmpty()) {
+  // The suffix of the file is used first, since the MIME type can be the same for different file types, like audio/ogg for both Vorbis and Opus.
+  Song::FileType filetype = Song::FiletypeByExtension(file_suffix);
+  if (filetype == Song::FileType::Unknown) {
+    filetype = Song::FileType::Stream;
+  }
+  if (filetype == Song::FileType::Stream && !mimetype.isEmpty()) {
     QMimeDatabase mimedb;
     const QStringList suffixes = mimedb.mimeTypeForName(mimetype).suffixes();
     for (const QString &suffix : suffixes) {
@@ -767,10 +777,7 @@ void SubsonicRequest::AlbumCoverReceived(QNetworkReply *reply, const AlbumCoverR
     return;
   }
 
-  QString mimetype = reply->header(QNetworkRequest::ContentTypeHeader).toString();
-  if (mimetype.contains(u';')) {
-    mimetype = mimetype.left(mimetype.indexOf(u';'));
-  }
+  const QString mimetype = Utilities::MimeTypeFromContentType(reply->header(QNetworkRequest::ContentTypeHeader).toString());
   if (!ImageUtils::IsSupportedImageType(mimetype)) {
     Warn(QStringLiteral("Unsupported mimetype for image reader %1 for %2").arg(mimetype, Utilities::UrlForLog(request.url)));
     if (album_covers_requests_sent_.contains(request.cover_id)) album_covers_requests_sent_.remove(request.cover_id);

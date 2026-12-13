@@ -22,6 +22,7 @@
 #include "config.h"
 
 #include <algorithm>
+#include <array>
 #include <limits>
 
 #ifdef HAVE_GPOD
@@ -43,6 +44,7 @@
 #include <QVariantMap>
 #include <QString>
 #include <QStringList>
+#include <QHash>
 #include <QRegularExpression>
 #include <QRegularExpressionMatch>
 #include <QRegularExpressionMatchIterator>
@@ -53,6 +55,7 @@
 #include <taglib/tstring.h>
 
 #include "includes/sqlhelper.h"
+#include "core/logging.h"
 #include "core/standardpaths.h"
 #include "core/iconloader.h"
 #include "core/enginemetadata.h"
@@ -883,7 +886,16 @@ bool Song::id3v2_tags_supported() const {
 
 int Song::ColumnIndex(const QString &field) {
 
-  return static_cast<int>(kRowIdColumns.indexOf(field));
+  static const QHash<QString, int> column_indexes = []() {
+    QHash<QString, int> indexes;
+    indexes.reserve(kRowIdColumns.count());
+    for (qsizetype i = 0; i < kRowIdColumns.count(); ++i) {
+      indexes.insert(kRowIdColumns.at(i), static_cast<int>(i));
+    }
+    return indexes;
+  }();
+
+  return column_indexes.value(field, -1);
 
 }
 
@@ -945,15 +957,6 @@ QString Song::TitleWithCompilationArtist() const {
   if (is_compilation() && !d->artist_.isEmpty() && !d->artist_.contains("various"_L1, Qt::CaseInsensitive)) title = d->artist_ + u" - "_s + title;
 
   return title;
-
-}
-
-QString Song::SampleRateBitDepthToText() const {
-
-  if (d->samplerate_ == -1) return ""_L1;
-  if (d->bitdepth_ == -1) return QStringLiteral("%1 hz").arg(d->samplerate_);
-
-  return QStringLiteral("%1 hz / %2 bit").arg(d->samplerate_).arg(d->bitdepth_);
 
 }
 
@@ -1422,28 +1425,6 @@ QString Song::ShareURL() const {
 
 }
 
-bool Song::IsFileLossless() const {
-
-  switch (filetype()) {
-    case FileType::WAV:
-    case FileType::FLAC:
-    case FileType::OggFlac:
-    case FileType::WavPack:
-    case FileType::AIFF:
-    case FileType::DSF:
-    case FileType::DSDIFF:
-    case FileType::APE:
-    case FileType::TrueAudio:
-    case FileType::PCM:
-    case FileType::CDDA:
-    case FileType::ALAC:
-      return true;
-    default:
-      return false;
-  }
-
-}
-
 Song::FileType Song::FiletypeByMimetype(const QString &mimetype) {
 
   if (mimetype.compare("audio/wav"_L1, Qt::CaseInsensitive) == 0 || mimetype.compare("audio/x-wav"_L1, Qt::CaseInsensitive) == 0) return FileType::WAV;
@@ -1506,6 +1487,8 @@ QStringList Song::ExtensionsForFiletype(const FileType filetype) {
     case FileType::WAV:         return QStringList() << u"wav"_s << u"wave"_s;
     case FileType::FLAC:        return QStringList() << u"flac"_s;
     case FileType::WavPack:     return QStringList() << u"wavpack"_s << u"wv"_s;
+    // Other Ogg files can have these extensions too, but Vorbis is the most common.
+    case FileType::OggVorbis:   return QStringList() << u"ogg"_s << u"oga"_s;
     case FileType::OggOpus:     return QStringList() << u"opus"_s;
     case FileType::OggSpeex:    return QStringList() << u"speex"_s << u"spx"_s;
     case FileType::MPEG:        return QStringList() << u"mp2"_s << u"mp3"_s;
@@ -1513,6 +1496,7 @@ QStringList Song::ExtensionsForFiletype(const FileType filetype) {
     case FileType::ASF:         return QStringList() << u"asf"_s << u"wma"_s;
     case FileType::AIFF:        return QStringList() << u"aiff"_s << u"aif"_s << u"aifc"_s;
     case FileType::MPC:         return QStringList() << u"mpc"_s << u"mp+"_s << u"mpp"_s;
+    case FileType::TrueAudio:   return QStringList() << u"tta"_s;
     case FileType::DSF:         return QStringList() << u"dsf"_s;
     case FileType::DSDIFF:      return QStringList() << u"dsd"_s << u"dff"_s;
     case FileType::APE:         return QStringList() << u"ape"_s;
@@ -1532,6 +1516,7 @@ Song::FileType Song::FiletypeByExtension(const QString &ext) {
   static const QList<FileType> kFiletypesWithExtensions = QList<FileType>() << FileType::WAV
                                                                             << FileType::FLAC
                                                                             << FileType::WavPack
+                                                                            << FileType::OggVorbis
                                                                             << FileType::OggOpus
                                                                             << FileType::OggSpeex
                                                                             << FileType::MPEG
@@ -1539,6 +1524,7 @@ Song::FileType Song::FiletypeByExtension(const QString &ext) {
                                                                             << FileType::ASF
                                                                             << FileType::AIFF
                                                                             << FileType::MPC
+                                                                            << FileType::TrueAudio
                                                                             << FileType::DSF
                                                                             << FileType::DSDIFF
                                                                             << FileType::APE
@@ -1596,14 +1582,6 @@ QString Song::ImageCacheDir(const Source source) {
 
   return QString();
 
-}
-
-bool Song::CompareSongsName(const Song &song1, const Song &song2) {
-  return song1.PrettyTitleWithArtist().localeAwareCompare(song2.PrettyTitleWithArtist()) < 0;
-}
-
-void Song::SortSongsListAlphabetically(SongList &songs) {
-  std::sort(songs.begin(), songs.end(), CompareSongsName);
 }
 
 void Song::Init(const QString &title, const QString &artist, const QString &album, const qint64 length_nanosec) {
@@ -1757,7 +1735,15 @@ void Song::InitArtManual() {
 
   // If we don't have cover art, check if we have one in the cache
   if (d->art_manual_.isEmpty() && !effective_albumartist().isEmpty() && !effective_album().isEmpty()) {
-    const QString image_cache_dir = ImageCacheDir(d->source_);
+    static const std::array<QString, kSourceCount> image_cache_dirs = []() {
+      std::array<QString, kSourceCount> dirs;
+      for (int i = 0; i < kSourceCount; ++i) {
+        dirs[static_cast<size_t>(i)] = ImageCacheDir(static_cast<Source>(i));
+      }
+      return dirs;
+    }();
+    const int source = static_cast<int>(d->source_);
+    const QString image_cache_dir = source >= 0 && source < kSourceCount ? image_cache_dirs[static_cast<size_t>(source)] : ImageCacheDir(d->source_);
     const QString path = image_cache_dir + QLatin1Char('/') + QString::fromLatin1(CoverUtils::Sha1CoverHash(effective_albumartist(), effective_album()).toHex()) + u".jpg"_s;
     if (QFile::exists(path)) {
       d->art_manual_ = QUrl::fromLocalFile(path);
@@ -1854,6 +1840,10 @@ void Song::InitFromItdb(Itdb_Track *track, const QString &prefix) {
       GError *error = nullptr;
       if (dir.exists() && gdk_pixbuf_save(pixbuf, cover_file.toUtf8().constData(), "jpeg", &error, nullptr)) {
         d->art_manual_ = QUrl::fromLocalFile(cover_file);
+      }
+      else if (error) {
+        qLog(Error) << "Could not save thumbnail" << cover_file << error->message;
+        g_error_free(error);
       }
       g_object_unref(pixbuf);
     }
@@ -2299,7 +2289,8 @@ size_t qHash(const Song &song) {
 
 size_t HashSimilar(const Song &song) {
   // Should compare the same fields as function IsSimilar
-  return qHash(song.title().toLower()) ^ qHash(song.artist().toLower()) ^ qHash(song.album().toLower()) ^ qHash(song.fingerprint()) ^ qHash(song.acoustid_fingerprint());
+  // The case insensitive compare in IsSimilar is the same as comparing the case folded strings, the lowercase strings can be different, like for the Greek final sigma.
+  return qHash(song.title().toCaseFolded()) ^ qHash(song.artist().toCaseFolded()) ^ qHash(song.album().toCaseFolded()) ^ qHash(song.fingerprint()) ^ qHash(song.acoustid_fingerprint());
 }
 
 bool Song::ContainsRegexList(const QString &str, const RegularExpressionList &regex_list) {
@@ -2331,12 +2322,6 @@ bool Song::AlbumContainsDisc(const QString &album) {
 QString Song::AlbumRemoveDisc(const QString &album) {
 
   return StripRegexList(album, kAlbumDisc);
-
-}
-
-QString Song::AlbumRemoveMisc(const QString &album) {
-
-  return StripRegexList(album, kAlbumMisc);
 
 }
 
@@ -2405,10 +2390,10 @@ QString Song::ReplaceVariable(const QString &variable, const QString &newline, c
     value = albumartistsort();
   }
   else if (variable == "%track%"_L1) {
-    value.setNum(track());
+    value = track() > 0 ? QString::number(track()) : QString();
   }
   else if (variable == "%disc%"_L1) {
-    value.setNum(disc());
+    value = disc() > 0 ? QString::number(disc()) : QString();
   }
   else if (variable == "%year%"_L1) {
     value = PrettyYear();

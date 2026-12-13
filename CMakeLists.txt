@@ -543,7 +543,6 @@ set(SOURCES
   src/core/urlhandlers.cpp
   src/core/iconloader.cpp
   src/core/iconmapper.cpp
-  src/core/standarditemiconloader.cpp
   src/core/scopedflag.cpp
   src/core/scopedtransaction.cpp
   src/core/translations.cpp
@@ -657,6 +656,7 @@ set(SOURCES
   src/engine/audiodevicelisters.cpp
   src/engine/audiodevicelister.cpp
   src/engine/gststartup.cpp
+  src/engine/gstthreadtaskpool.cpp
   src/engine/gstengine.cpp
   src/engine/streammetadataparser.cpp
   src/engine/gstenginepipeline.cpp
@@ -977,7 +977,6 @@ set(HEADERS
   src/core/thread.h
   src/core/urlhandlers.h
   src/core/urlhandler.h
-  src/core/standarditemiconloader.h
   src/core/mimedata.h
   src/core/stylesheetloader.h
   src/core/localredirectserver.h

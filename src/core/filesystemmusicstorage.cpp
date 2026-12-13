@@ -194,16 +194,20 @@ QString StageFileCopy(const QString &source, const QString &destination, const b
     // The temporary file is only kept when the copy is complete, it's removed by the destructor otherwise, also when remove() above fails because flushing the file failed again.
     destination_file.setAutoRemove(false);
 
-    // The permissions are set before the copy is renamed, so it doesn't have other permissions at the destination, they're read from the open source file, so they're not lost when it's removed while copying.
+    // The permissions are set before the copy is renamed, so it doesn't have other permissions at the destination, they're read from the open source file, so they're not lost or mixed with those of another file when it's removed or replaced while copying.
     // Some filesystems, like FAT, exFAT and CIFS, can't set them, then the copy has the permissions of the filesystem, like QFile::copy() does.
-    if (!destination_file.setPermissions(Utilities::FilePermissions(source_file))) {
+    const std::optional<QFileDevice::Permissions> permissions = Utilities::FilePermissions(source_file);
+    if (!permissions.has_value()) {
+      qLog(Warning) << "Could not read the permissions of" << source;
+    }
+    else if (!destination_file.setPermissions(permissions.value())) {
       qLog(Warning) << "Could not set the permissions of" << destination << destination_file.errorString();
     }
   }
 
   if (require_image && QImageReader(temporary_filename).read().isNull()) {
     qLog(Error) << source << "is not an image";
-    Utilities::RemoveTemporaryFile(temporary_filename);
+    Utilities::RemoveFileAlsoReadOnly(temporary_filename);
     return QString();
   }
 
@@ -220,7 +224,7 @@ bool CopyFileStaged(const QString &source, const QString &destination, const boo
   if (temporary_filename.isEmpty()) return false;
 
   if (!RenameFile(temporary_filename, destination)) {
-    Utilities::RemoveTemporaryFile(temporary_filename);
+    Utilities::RemoveFileAlsoReadOnly(temporary_filename);
     return false;
   }
 
@@ -244,13 +248,13 @@ bool ReplaceFileStaged(const QString &source, const QString &destination, const 
 
   // Otherwise the destination is renamed to a backup first, which is only done for a file, the destination can have been replaced by a directory in the meantime.
   if (!QFileInfo(destination).isFile()) {
-    Utilities::RemoveTemporaryFile(temporary_filename);
+    Utilities::RemoveFileAlsoReadOnly(temporary_filename);
     return false;
   }
 
   const QString backup_filename = UnusedTemporaryFilename(destination);
   if (backup_filename.isEmpty() || !RenameFile(destination, backup_filename)) {
-    Utilities::RemoveTemporaryFile(temporary_filename);
+    Utilities::RemoveFileAlsoReadOnly(temporary_filename);
     return false;
   }
 
@@ -259,7 +263,7 @@ bool ReplaceFileStaged(const QString &source, const QString &destination, const 
     if (!RenameFile(backup_filename, destination)) {
       qLog(Error) << "Could not restore" << destination << "from" << backup_filename;
     }
-    Utilities::RemoveTemporaryFile(temporary_filename);
+    Utilities::RemoveFileAlsoReadOnly(temporary_filename);
     return false;
   }
 
@@ -267,11 +271,11 @@ bool ReplaceFileStaged(const QString &source, const QString &destination, const 
     if (!RenameFile(backup_filename, destination)) {
       qLog(Error) << "Could not restore" << destination << "from" << backup_filename;
     }
-    Utilities::RemoveTemporaryFile(temporary_filename);
+    Utilities::RemoveFileAlsoReadOnly(temporary_filename);
     return false;
   }
 
-  if (!Utilities::RemoveTemporaryFile(backup_filename)) {
+  if (!Utilities::RemoveFileAlsoReadOnly(backup_filename)) {
     qLog(Warning) << "Could not remove" << backup_filename;
   }
 
@@ -313,7 +317,7 @@ bool MoveSongFileReplacingStaged(const QString &source, const QString &destinati
 
   const QString backup_filename = UnusedTemporaryFilename(destination);
   if (backup_filename.isEmpty() || !RenameFile(destination, backup_filename)) {
-    Utilities::RemoveTemporaryFile(temporary_filename);
+    Utilities::RemoveFileAlsoReadOnly(temporary_filename);
     return false;
   }
 
@@ -322,7 +326,7 @@ bool MoveSongFileReplacingStaged(const QString &source, const QString &destinati
     if (!RenameFile(backup_filename, destination)) {
       qLog(Error) << "Could not restore" << destination << "from" << backup_filename;
     }
-    Utilities::RemoveTemporaryFile(temporary_filename);
+    Utilities::RemoveFileAlsoReadOnly(temporary_filename);
     return false;
   }
 
@@ -330,13 +334,13 @@ bool MoveSongFileReplacingStaged(const QString &source, const QString &destinati
     if (!RenameFile(backup_filename, destination)) {
       qLog(Error) << "Could not restore" << destination << "from" << backup_filename;
     }
-    Utilities::RemoveTemporaryFile(temporary_filename);
+    Utilities::RemoveFileAlsoReadOnly(temporary_filename);
     return false;
   }
 
   if (!QFile::remove(source)) {
     // The backup is kept when it can't be renamed back, so the destination which was replaced is not lost.
-    if (!Utilities::RemoveTemporaryFile(destination)) {
+    if (!Utilities::RemoveFileAlsoReadOnly(destination)) {
       song_installed = true;
       qLog(Error) << "Could not remove" << destination << "to restore it from" << backup_filename;
     }
@@ -346,7 +350,7 @@ bool MoveSongFileReplacingStaged(const QString &source, const QString &destinati
     return false;
   }
 
-  if (!Utilities::RemoveTemporaryFile(backup_filename)) {
+  if (!Utilities::RemoveFileAlsoReadOnly(backup_filename)) {
     qLog(Warning) << "Could not remove" << backup_filename;
   }
 
@@ -391,7 +395,7 @@ bool MoveSongFile(const QString &source, const QString &destination, const bool 
 
   if (!QFile::remove(source)) {
     // The copy has the permissions of the source, which can be read-only, then it can't be removed on Windows without making it writable.
-    if (!Utilities::RemoveTemporaryFile(destination)) {
+    if (!Utilities::RemoveFileAlsoReadOnly(destination)) {
       song_installed = true;
       qLog(Error) << "Could not remove" << destination << "after" << source << "could not be removed";
     }
@@ -535,7 +539,7 @@ bool FilesystemMusicStorage::CopyToStorage(const CopyJob &job, QString &error_te
       }
       const bool cover_copy_success = cover_dest_exists ? ReplaceFileStaged(cover_src.absoluteFilePath(), cover_dest.absoluteFilePath(), true) : CopyFileStaged(cover_src.absoluteFilePath(), cover_dest.absoluteFilePath(), true);
       if (!cover_copy_success) {
-        if (!cover_backup_filename.isEmpty()) Utilities::RemoveTemporaryFile(cover_backup_filename);
+        if (!cover_backup_filename.isEmpty()) Utilities::RemoveFileAlsoReadOnly(cover_backup_filename);
         error_text = QObject::tr("Could not copy album cover %1 to %2.").arg(cover_src.absoluteFilePath(), cover_dest.absoluteFilePath());
         qLog(Error) << error_text;
         return false;
@@ -600,22 +604,27 @@ bool FilesystemMusicStorage::CopyToStorage(const CopyJob &job, QString &error_te
     // Remove the cover when it was next to the song and the song was the last file in that directory, so the directory can be removed.
     // Only when the cover is in the destination, either copied now, or by a previous song of the album, but not when the destination has another cover with the same filename.
     // The cover which is removed is the original cover, also when a scaled copy of it was copied, or when it was embedded in the song instead.
-    // An embedded cover file is only removed when it still has the contents which were embedded.
-    const bool cover_embedded = job.cover_embedded_ && !job.cover_embedded_hash_.isEmpty() && Utilities::FileSha1(job.cover_original()) == job.cover_embedded_hash_;
-    const bool cover_transferred = cover_embedded || (!job.cover_embedded_ && !cover_src.filePath().isEmpty() && (cover_copied || Utilities::FilesHaveSameContents(cover_src.absoluteFilePath(), cover_dest.absoluteFilePath())));
-    if (result && cover_transferred && !job.cover_original().isEmpty()) {
+    // The covers are only read when the cover would be removed otherwise, the other songs of an album are not the last file in the directory.
+    if (result && !job.cover_original().isEmpty()) {
       const QFileInfo cover_original(job.cover_original());
       if (cover_original.absolutePath() == original.absolutePath()) {
         const QStringList remaining_entries = QDir(original.absolutePath()).entryList(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot);
         if (remaining_entries == QStringList() << cover_original.fileName()) {
-          // The original of a cover which was copied from a copy of it, like a scaled copy, is only removed when it still has the contents the copy was made from.
-          bool cover_original_unchanged = job.cover_original_hash_.isEmpty() || Utilities::FileSha1(cover_original.absoluteFilePath()) == job.cover_original_hash_;
-          // A cover which was copied as a file is only removed when the destination still has the cover which was copied, the scaled copy, or the cover itself when it was copied as it is.
-          // Either can be replaced by another cover after the cover was copied, a required cover is copied before the song is moved.
-          if (cover_original_unchanged && !job.cover_embedded_) {
-            cover_original_unchanged = Utilities::FilesHaveSameContents(cover_src.absoluteFilePath(), cover_dest.absoluteFilePath());
+          bool remove_cover = false;
+          if (job.cover_embedded_) {
+            // An embedded cover file is only removed when it still has the contents which were embedded.
+            remove_cover = !job.cover_embedded_hash_.isEmpty() && Utilities::FileSha1(cover_original.absoluteFilePath()) == job.cover_embedded_hash_;
           }
-          if (cover_original_unchanged) {
+          else if (!cover_src.filePath().isEmpty()) {
+            // A cover which was copied as a file is only removed when the destination still has the cover which was copied, the scaled copy, or the cover itself when it was copied as it is.
+            // Either can be replaced by another cover after the cover was copied, a required cover is copied before the song is moved.
+            remove_cover = Utilities::FilesHaveSameContents(cover_src.absoluteFilePath(), cover_dest.absoluteFilePath());
+          }
+          // The original of a cover which was copied from a copy of it, like a scaled copy, is only removed when it still has the contents the copy was made from.
+          if (remove_cover && !job.cover_original_hash_.isEmpty()) {
+            remove_cover = Utilities::FileSha1(cover_original.absoluteFilePath()) == job.cover_original_hash_;
+          }
+          if (remove_cover) {
             QFile::remove(cover_original.absoluteFilePath());
           }
         }
@@ -691,11 +700,11 @@ bool FilesystemMusicStorage::CopyToStorage(const CopyJob &job, QString &error_te
       }
     }
     // The cover has the permissions of the cover it's a copy of, which can be read-only.
-    if (cover_created && !Utilities::RemoveTemporaryFile(cover_dest.absoluteFilePath())) {
+    if (cover_created && !Utilities::RemoveFileAlsoReadOnly(cover_dest.absoluteFilePath())) {
       qLog(Error) << "Could not remove album cover" << cover_dest.absoluteFilePath();
     }
   }
-  if (!cover_backup_filename.isEmpty()) Utilities::RemoveTemporaryFile(cover_backup_filename);
+  if (!cover_backup_filename.isEmpty()) Utilities::RemoveFileAlsoReadOnly(cover_backup_filename);
 
   return result;
 
@@ -717,16 +726,18 @@ bool FilesystemMusicStorage::DeleteFromStorage(const DeleteJob &job) {
     qLog(Warning) << "Moving file to trash failed for" << path << ", falling back to direct deletion";
   }
 
+  // Read-only files are deleted too, like the files in a directory, otherwise on Windows they couldn't be deleted.
+  QString error;
   bool success = false;
   if (fileInfo.isDir()) {
-    success = Utilities::RemoveRecursive(path);
+    success = Utilities::RemoveRecursive(path, error);
   }
   else {
-    success = QFile::remove(path);
+    success = Utilities::RemoveFileAlsoReadOnly(path, error);
   }
 
   if (!success) {
-    qLog(Error) << "Failed to delete file" << path;
+    qLog(Error) << "Failed to delete file" << path << error;
   }
 
   return success;

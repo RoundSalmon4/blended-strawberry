@@ -75,8 +75,9 @@ TEST(SongTest, FiletypeByExtension) {
                                                                                                    << qMakePair(u"vgm"_s, Song::FileType::VGM)
                                                                                                    << qMakePair(u"FLAC"_s, Song::FileType::FLAC)
                                                                                                    << qMakePair(u"Mp3"_s, Song::FileType::MPEG)
-                                                                                                   << qMakePair(u"ogg"_s, Song::FileType::Unknown)
-                                                                                                   << qMakePair(u"tta"_s, Song::FileType::Unknown)
+                                                                                                   << qMakePair(u"ogg"_s, Song::FileType::OggVorbis)
+                                                                                                   << qMakePair(u"oga"_s, Song::FileType::OggVorbis)
+                                                                                                   << qMakePair(u"tta"_s, Song::FileType::TrueAudio)
                                                                                                    << qMakePair(u"dat"_s, Song::FileType::Unknown)
                                                                                                    << qMakePair(QString(), Song::FileType::Unknown);
 
@@ -137,6 +138,20 @@ TEST(SongTest, ReplaceVariable) {
   ASSERT_EQ(song.ReplaceVariable(u"%playcount%"_s, ""_L1), QString::number(song.playcount()));
   ASSERT_EQ(song.ReplaceVariable(u"%skipcount%"_s, ""_L1), QString::number(song.skipcount()));
   ASSERT_EQ(song.ReplaceVariable(u"%rating%"_s, ""_L1), song.PrettyRating());
+
+}
+
+// Regression test: a song without a track or disc number showed -1.
+TEST(SongTest, ReplaceVariableWithoutTrackAndDisc) {
+
+  Song song;
+  EXPECT_EQ(QString(), song.ReplaceVariable(u"%track%"_s, ""_L1));
+  EXPECT_EQ(QString(), song.ReplaceVariable(u"%disc%"_s, ""_L1));
+
+  song.set_track(0);
+  song.set_disc(0);
+  EXPECT_EQ(QString(), song.ReplaceVariable(u"%track%"_s, ""_L1));
+  EXPECT_EQ(QString(), song.ReplaceVariable(u"%disc%"_s, ""_L1));
 
 }
 
@@ -213,6 +228,34 @@ TEST(SongTest, InitArtManualFindsCoverWithHashWithoutSeparator) {
 
   QFile::remove(cover_path);
   QFile::remove(cover_path_without_separator);
+
+}
+
+TEST(SongTest, ColumnIndexIsTheIndexInTheColumnList) {
+
+  for (qsizetype i = 0; i < Song::kRowIdColumns.count(); ++i) {
+    EXPECT_EQ(i, Song::ColumnIndex(Song::kRowIdColumns.at(i))) << Song::kRowIdColumns.at(i).toStdString();
+  }
+  EXPECT_EQ(0, Song::ColumnIndex(u"ROWID"_s));
+  EXPECT_EQ(-1, Song::ColumnIndex(u"no_such_column"_s));
+
+}
+
+// Regression test: the hash used the lowercase strings, which can be different for strings which are equal in the case insensitive compare of IsSimilar, so removing the duplicates of a playlist didn't remove them.
+TEST(SongTest, HashSimilarIsEqualForSimilarSongs) {
+
+  Song song1;
+  song1.set_title(u"ΟΔΥΣΣΕΥΣ"_s);
+  song1.set_artist(u"\u00B5-Ziq"_s);
+  song1.set_album(u"Lo\u017Ft"_s);
+
+  Song song2;
+  song2.set_title(u"Οδυσσευς"_s);
+  song2.set_artist(u"\u03BC-ziq"_s);
+  song2.set_album(u"lost"_s);
+
+  ASSERT_TRUE(song1.IsSimilar(song2));
+  EXPECT_EQ(HashSimilar(song1), HashSimilar(song2));
 
 }
 

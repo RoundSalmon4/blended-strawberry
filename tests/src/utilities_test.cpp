@@ -20,6 +20,8 @@
  */
 
 #include <limits>
+#include <cstdio>
+#include <string>
 
 #include "gtest_include.h"
 
@@ -32,16 +34,35 @@
 #include <QUrl>
 #include <QDateTime>
 #include <QTimeZone>
+#include <QLocale>
 #include <QRegularExpression>
 #include <QTemporaryDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QDir>
 #include <QSaveFile>
+#include <QScopeGuard>
 #include <QSqlRecord>
 #include <QSqlField>
 #include <QXmlStreamReader>
 #include <QtDebug>
+#include <QLoggingCategory>
+#include <QObject>
+#include <QCoreApplication>
+#include <QEvent>
+#include <QBuffer>
+
+#ifdef Q_OS_LINUX
+#  include <unistd.h>
+#  include <fcntl.h>
+#  include <sys/ioctl.h>
+#  include <sys/syscall.h>
+#  include <linux/fs.h>
+#endif
+
+#ifdef Q_OS_WIN32
+#  include <windows.h>
+#endif
 
 #include "test_utils.h"
 #include "environmentvariablerestorer.h"
@@ -57,6 +78,8 @@
 #include "utilities/textencodingutils.h"
 #include "utilities/coverutils.h"
 #include "utilities/fileutils.h"
+#include "utilities/credentialsutils.h"
+#include "utilities/threadutils.h"
 #include "utilities/cddautils.h"
 #include "includes/sqlhelper.h"
 #include "core/logging.h"
@@ -106,7 +129,8 @@ TEST(UtilitiesTest, PrettyTimeNanosec) {
 
 TEST(UtilitiesTest, WordyTime) {
 
-  ASSERT_EQ(Utilities::WordyTime(787200), u"9 days 2:40:00"_s);
+  // Without a translation, the plural form is the source text.
+  ASSERT_EQ(Utilities::WordyTime(787200), u"9 day(s) 2:40:00"_s);
 
 }
 
@@ -114,7 +138,7 @@ TEST(UtilitiesTest, WordyTimeNanosec) {}
 
 TEST(UtilitiesTest, Ago) {
 
-  ASSERT_EQ(Utilities::Ago(QDateTime::currentSecsSinceEpoch() - 604800, QLocale()), u"7 days ago"_s);
+  ASSERT_EQ(Utilities::Ago(QDateTime::currentSecsSinceEpoch() - 604800, QLocale()), u"7 day(s) ago"_s);
 
 }
 
@@ -144,29 +168,42 @@ TEST(UtilitiesTest, AgoFormatsWithTheLocale) {
 
 }
 
-TEST(UtilitiesTest, PrettyFutureDate) {}
+TEST(UtilitiesTest, PrettyFutureDate) {
+
+  const QDate today = QDate::currentDate();
+  EXPECT_EQ(QString(), Utilities::PrettyFutureDate(today.addDays(-1)));
+  EXPECT_EQ(u"Today"_s, Utilities::PrettyFutureDate(today));
+  EXPECT_EQ(u"Tomorrow"_s, Utilities::PrettyFutureDate(today.addDays(1)));
+  EXPECT_EQ(u"In 3 day(s)"_s, Utilities::PrettyFutureDate(today.addDays(3)));
+  EXPECT_EQ(u"Next week"_s, Utilities::PrettyFutureDate(today.addDays(10)));
+  EXPECT_EQ(u"In 3 week(s)"_s, Utilities::PrettyFutureDate(today.addDays(21)));
+
+}
 
 TEST(UtilitiesTest, PrettySize) {
 
-  ASSERT_EQ(Utilities::PrettySize(787200), u"787.2 KB"_s);
+  ASSERT_EQ(Utilities::PrettySize(787200, QLocale::c()), u"787.2 KB"_s);
 
 }
 
 // Regression test: the sizes at the unit boundaries were shown with the smaller unit, like "1000 bytes" and "1000.0 KB", and sizes above 1000 GB were shown in GB.
 TEST(UtilitiesTest, PrettySizeUnitBoundaries) {
 
-  EXPECT_EQ(QString(), Utilities::PrettySize(0));
-  EXPECT_EQ(u"1 bytes"_s, Utilities::PrettySize(1));
-  EXPECT_EQ(u"999 bytes"_s, Utilities::PrettySize(999));
-  EXPECT_EQ(u"1.0 KB"_s, Utilities::PrettySize(1000));
-  EXPECT_EQ(u"999.9 KB"_s, Utilities::PrettySize(999949));
+  const QLocale locale = QLocale::c();
+  // Zero has the unit too, so the callers don't need their own text for it.
+  EXPECT_EQ(u"0 byte(s)"_s, Utilities::PrettySize(0, locale));
+  // Without a translation, the plural form is the source text.
+  EXPECT_EQ(u"1 byte(s)"_s, Utilities::PrettySize(1, locale));
+  EXPECT_EQ(u"999 byte(s)"_s, Utilities::PrettySize(999, locale));
+  EXPECT_EQ(u"1.0 KB"_s, Utilities::PrettySize(1000, locale));
+  EXPECT_EQ(u"999.9 KB"_s, Utilities::PrettySize(999949, locale));
   // Sizes which round up to 1000 of a unit are shown with the next unit.
-  EXPECT_EQ(u"1.0 MB"_s, Utilities::PrettySize(999999));
-  EXPECT_EQ(u"1.0 MB"_s, Utilities::PrettySize(1000000));
-  EXPECT_EQ(u"1.5 GB"_s, Utilities::PrettySize(1500000000ULL));
-  EXPECT_EQ(u"1.0 TB"_s, Utilities::PrettySize(1000000000000ULL));
-  EXPECT_EQ(u"5.0 TB"_s, Utilities::PrettySize(5000000000000ULL));
-  EXPECT_EQ(u"18.4 EB"_s, Utilities::PrettySize(std::numeric_limits<quint64>::max()));
+  EXPECT_EQ(u"1.0 MB"_s, Utilities::PrettySize(999999, locale));
+  EXPECT_EQ(u"1.0 MB"_s, Utilities::PrettySize(1000000, locale));
+  EXPECT_EQ(u"1.5 GB"_s, Utilities::PrettySize(1500000000ULL, locale));
+  EXPECT_EQ(u"1.0 TB"_s, Utilities::PrettySize(1000000000000ULL, locale));
+  EXPECT_EQ(u"5.0 TB"_s, Utilities::PrettySize(5000000000000ULL, locale));
+  EXPECT_EQ(u"18.4 EB"_s, Utilities::PrettySize(std::numeric_limits<quint64>::max(), locale));
 
 }
 
@@ -248,6 +285,14 @@ TEST(UtilitiesTest, SqlHelperValues) {
 
 }
 
+// Regression test: the size was always formatted with the C locale, so it had a decimal point also in languages which use a decimal comma.
+TEST(UtilitiesTest, PrettySizeUsesLocale) {
+
+  EXPECT_EQ(u"4,7 MB"_s, Utilities::PrettySize(4700000, QLocale(QLocale::German, QLocale::Germany)));
+  EXPECT_EQ(u"4.7 MB"_s, Utilities::PrettySize(4700000, QLocale(QLocale::English, QLocale::UnitedStates)));
+
+}
+
 TEST(UtilitiesTest, PrettySize2) {
 
   ASSERT_EQ(Utilities::PrettySize(QSize(22, 32)), u"22x32"_s);
@@ -297,12 +342,104 @@ TEST(UtilitiesTest, DecodeHtmlEntities) {
 TEST(UtilitiesTest, PathWithoutFilenameExtension) {
 
   ASSERT_EQ(Utilities::PathWithoutFilenameExtension(u"/home/jonas/test/filename.txt"_s), u"/home/jonas/test/filename"_s);
+  // A dot in a directory name is not an extension.
+  EXPECT_EQ(u"/music.d/filename"_s, Utilities::PathWithoutFilenameExtension(u"/music.d/filename"_s));
+  EXPECT_EQ(u"/music.d/filename"_s, Utilities::PathWithoutFilenameExtension(u"/music.d/filename.flac"_s));
+  EXPECT_EQ(u"/music/file.name"_s, Utilities::PathWithoutFilenameExtension(u"/music/file.name.flac"_s));
 
 }
 
 TEST(UtilitiesTest, FiddleFileExtension) {
 
   ASSERT_EQ(Utilities::FiddleFileExtension(u"/home/jonas/test/filename.txt"_s, u"db"_s), u"/home/jonas/test/filename.db"_s);
+
+}
+
+namespace {
+
+QStringList *sCapturedMessages = nullptr;
+
+void CaptureMessage(const QtMsgType type, const QMessageLogContext &context, const QString &message) {
+
+  Q_UNUSED(type)
+  Q_UNUSED(context)
+
+  if (sCapturedMessages) sCapturedMessages->append(message);
+
+}
+
+// Counts the buffers which are deleted with deleteLater().
+class DeferredDeleteBufferCounter : public QObject {
+ public:
+  bool eventFilter(QObject *object, QEvent *event) override {
+    if (event->type() == QEvent::DeferredDelete && qobject_cast<QBuffer*>(object)) ++count;
+    return false;
+  }
+
+  int count = 0;
+};
+
+}  // namespace
+
+// Regression test: the level of the GLib messages was compared with the flags, so fatal errors, which have G_LOG_FLAG_FATAL, were logged at debug level, and were hidden with the default levels before the application was aborted.
+TEST(UtilitiesTest, GLibLogHandlerUsesTheLevelWithoutTheFlags) {
+
+  // GLib aborts after a fatal message, so the handler is called directly, like GLib calls it, after getting it back from GLib.
+  logging::InstallGLibLogHandler();
+  const GLogFunc handler = g_log_set_default_handler(g_log_default_handler, nullptr);
+  ASSERT_NE(nullptr, handler);
+
+  // The messages are debug messages in the default category, which Qt drops before the message handler when debug messages are disabled by the logging rules of the system, like on Fedora.
+  QLoggingCategory *default_category = QLoggingCategory::defaultCategory();
+  ASSERT_NE(nullptr, default_category);
+  const bool debug_enabled = default_category->isDebugEnabled();
+  default_category->setEnabled(QtDebugMsg, true);
+
+  QStringList messages;
+  sCapturedMessages = &messages;
+  const QtMessageHandler original_message_handler = qInstallMessageHandler(&CaptureMessage);
+  handler("Probe", static_cast<GLogLevelFlags>(G_LOG_LEVEL_ERROR | G_LOG_FLAG_FATAL), "fatal error", nullptr);
+  handler("Probe", static_cast<GLogLevelFlags>(G_LOG_LEVEL_WARNING | G_LOG_FLAG_FATAL), "fatal warning", nullptr);
+  handler("Probe", static_cast<GLogLevelFlags>(G_LOG_LEVEL_CRITICAL | G_LOG_FLAG_RECURSION), "recursive critical", nullptr);
+  handler("Probe", G_LOG_LEVEL_WARNING, "warning", nullptr);
+  handler("Probe", G_LOG_LEVEL_MESSAGE, "message", nullptr);
+  qInstallMessageHandler(original_message_handler);
+  sCapturedMessages = nullptr;
+  default_category->setEnabled(QtDebugMsg, debug_enabled);
+
+  ASSERT_EQ(5, messages.count());
+  EXPECT_TRUE(messages.at(0).contains(" ERROR "_L1) && messages.at(0).contains("fatal error"_L1)) << messages.at(0).toStdString();
+  EXPECT_TRUE(messages.at(1).contains(" ERROR "_L1) && messages.at(1).contains("fatal warning"_L1)) << messages.at(1).toStdString();
+  EXPECT_TRUE(messages.at(2).contains(" ERROR "_L1) && messages.at(2).contains("recursive critical"_L1)) << messages.at(2).toStdString();
+  EXPECT_TRUE(messages.at(3).contains(" WARN "_L1) && messages.at(3).contains("warning"_L1)) << messages.at(3).toStdString();
+  EXPECT_TRUE(messages.at(4).contains(" INFO "_L1) && messages.at(4).contains("message"_L1)) << messages.at(4).toStdString();
+
+}
+
+// Regression test: the buffer of each line of a Qt message was deleted with deleteLater(), so the buffers piled up in threads without an event loop, like the GStreamer threads.
+TEST(UtilitiesTest, QtMessagesDoNotLeaveBuffersForTheEventLoop) {
+
+  DeferredDeleteBufferCounter counter;
+  QCoreApplication::instance()->installEventFilter(&counter);
+
+  testing::internal::CaptureStdout();
+  qWarning("first line\nsecond line");
+  const std::string output = testing::internal::GetCapturedStdout();
+  QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+
+  EXPECT_EQ(0, counter.count);
+  EXPECT_NE(std::string::npos, output.find("first line")) << output;
+  EXPECT_NE(std::string::npos, output.find("second line")) << output;
+
+}
+
+// Regression test: each write changed the position of the device, which is shared by all threads for the filtered messages.
+TEST(UtilitiesTest, WritingToNullDeviceDoesNotChangeIt) {
+
+  logging::NullDevice device;
+  ASSERT_TRUE(device.open(QIODevice::ReadWrite));
+  EXPECT_EQ(4, device.write("test", 4));
+  EXPECT_EQ(0, device.pos());
 
 }
 
@@ -314,6 +451,24 @@ TEST(UtilitiesTest, SetEnvGetEnv) {
   Utilities::SetEnv(var.toUtf8().constData(), value);
   ASSERT_EQ(Utilities::GetEnv(var), value);
   Utilities::SetEnv(var.toUtf8().constData(), ""_L1);
+
+}
+
+// Regression test: an empty value removed the variable on Windows, but set it to an empty value on the other platforms.
+TEST(UtilitiesTest, SetEnvWithEmptyValueRemovesVariable) {
+
+  const EnvironmentVariableRestorer restorer(kTestEnvironmentVariable);
+  Utilities::SetEnv(kTestEnvironmentVariable, u"value"_s);
+  ASSERT_TRUE(qEnvironmentVariableIsSet(kTestEnvironmentVariable));
+
+  Utilities::SetEnv(kTestEnvironmentVariable, QString());
+  EXPECT_FALSE(qEnvironmentVariableIsSet(kTestEnvironmentVariable));
+  EXPECT_EQ(nullptr, g_getenv(kTestEnvironmentVariable));
+
+  Utilities::SetEnv(kTestEnvironmentVariable, u"value"_s);
+  Utilities::SetEnv(kTestEnvironmentVariable, ""_L1);
+  EXPECT_FALSE(qEnvironmentVariableIsSet(kTestEnvironmentVariable));
+  EXPECT_EQ(nullptr, g_getenv(kTestEnvironmentVariable));
 
 }
 
@@ -338,6 +493,61 @@ TEST(UtilitiesTest, Transliterate) {
   EXPECT_EQ(Utilities::Transliterate(u"Ελληνικά"_s), u"Ellenika"_s);
   EXPECT_EQ(Utilities::Transliterate(u"Café \U0001F3B5 Naïve"_s), u"Cafe \U0001F3B5 Naive"_s);
   EXPECT_TRUE(Utilities::Transliterate(QString()).isEmpty());
+
+}
+
+// ASCII text is returned without transliterating it, which is only correct when transliterating doesn't change any ASCII character.
+TEST(UtilitiesTest, TransliterateKeepsAscii) {
+
+  QString ascii;
+  for (char16_t c = 0; c < 0x80; ++c) {
+    ascii.append(QChar(c));
+  }
+  EXPECT_EQ(ascii, Utilities::Transliterate(ascii));
+  // Also when the ASCII is in text which is transliterated.
+  EXPECT_EQ(ascii + u"AEOA"_s, Utilities::Transliterate(ascii + u"ÆØÅ"_s));
+
+}
+
+#ifdef Q_OS_LINUX
+// Regression test: kernels before 5.15 return the class none with level 4 for the main thread when it never had its I/O priority set, which ioprio_set() rejects, so the streaming threads kept the idle I/O priority.
+TEST(UtilitiesTest, ThreadIOPriorityToReset) {
+
+  constexpr long kClassShift = 13;
+  const long none_with_level = (static_cast<long>(Utilities::IoPriority::IOPRIO_CLASS_NONE) << kClassShift) | 4;
+  const long best_effort_7 = (static_cast<long>(Utilities::IoPriority::IOPRIO_CLASS_BE) << kClassShift) | 7;
+  const long best_effort_4 = (static_cast<long>(Utilities::IoPriority::IOPRIO_CLASS_BE) << kClassShift) | 4;
+  const long idle = static_cast<long>(Utilities::IoPriority::IOPRIO_CLASS_IDLE) << kClassShift;
+
+  // The class none is reset without a level, like kernels from 6.1 return it.
+  EXPECT_EQ(0, Utilities::ThreadIOPriorityToReset(none_with_level));
+  EXPECT_EQ(0, Utilities::ThreadIOPriorityToReset(0));
+
+  // Other priorities are kept, like the default of kernels 5.15 to 6.0, or a priority set with ionice.
+  EXPECT_EQ(best_effort_4, Utilities::ThreadIOPriorityToReset(best_effort_4));
+  EXPECT_EQ(best_effort_7, Utilities::ThreadIOPriorityToReset(best_effort_7));
+  EXPECT_EQ(idle, Utilities::ThreadIOPriorityToReset(idle));
+
+  // The class none with level 4 is rejected by the kernel, the value which is returned for it is accepted.
+  EXPECT_NE(0, syscall(SYS_ioprio_set, 1, 0, none_with_level));
+  EXPECT_EQ(0, syscall(SYS_ioprio_set, 1, 0, Utilities::ThreadIOPriorityToReset(none_with_level)));
+
+}
+#endif
+
+// Regression test: with another key, the padding of the decrypted text is right about 1 time in 256, then random bytes were returned as the API credential.
+TEST(UtilitiesTest, DecryptApiCredentialWithOtherKeyFails) {
+
+  // A sample value encrypted with "openssl enc -aes-256-cbc", like cmake/ApiCredentials.cmake does, with the SHA-256 of "strawberry-test-passphrase" as the key.
+  const QString value = u"ENC:00112233445566778899aabbccddeeff:pB7bMqk6tpsmPTsWGnUaFAiMcOSj1DN5/Kl0KSww4Akzbfx8Mmd4ou0bLroWoEbP"_s;
+  EXPECT_EQ(u"0123456789abcdef0123456789abcdef"_s, Utilities::DecryptApiCredential(value, QByteArrayLiteral("strawberry-test-passphrase")));
+
+  // The padding is right with the key from this passphrase, the decrypted text is 47 random bytes.
+  EXPECT_TRUE(Utilities::DecryptApiCredential(value, QByteArrayLiteral("wrong-passphrase-101")).isEmpty());
+  // The padding is wrong with most other keys.
+  EXPECT_TRUE(Utilities::DecryptApiCredential(value, QByteArrayLiteral("wrong-passphrase-0")).isEmpty());
+
+  EXPECT_TRUE(Utilities::DecryptApiCredential(u"ENC:0011:abc"_s, QByteArrayLiteral("strawberry-test-passphrase")).isEmpty());
 
 }
 
@@ -407,18 +617,44 @@ TEST(UtilitiesTest, FilePermissionsOfRemovedFile) {
   // A file which doesn't exist has no permissions to give a copy.
   EXPECT_FALSE(Utilities::FilePermissions(temp_dir.filePath(u"missing.flac"_s)).has_value());
 
+  // A file which isn't open has no permissions to give a copy either.
+  EXPECT_FALSE(Utilities::FilePermissions(QFile(filename)).has_value());
+
 #ifdef Q_OS_UNIX
   // The permissions of the open file are read from the file itself, also after it's removed.
   ASSERT_TRUE(QFile::remove(filename));
   EXPECT_FALSE(Utilities::FilePermissions(filename).has_value());
-  const QFileDevice::Permissions permissions = Utilities::FilePermissions(file);
-  EXPECT_TRUE(permissions.testFlags(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ReadGroup));
-  EXPECT_FALSE(permissions.testAnyFlags(QFileDevice::ReadUser | QFileDevice::WriteUser | QFileDevice::ExeUser));
+  EXPECT_EQ(Utilities::FilePermissions(file), QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ReadGroup);
 #else
-  EXPECT_TRUE(Utilities::FilePermissions(file).testFlag(QFileDevice::ReadOwner));
+  EXPECT_TRUE(Utilities::FilePermissions(file).value_or(QFileDevice::Permissions()).testFlag(QFileDevice::ReadOwner));
 #endif
 
 }
+
+#ifdef Q_OS_UNIX
+// Regression test: the permissions of the open file were combined with those of the file at its path, so when it was replaced while copying, the copy got the permissions of both files.
+TEST(UtilitiesTest, FilePermissionsOfReplacedFile) {
+
+  QTemporaryDir temp_dir;
+  ASSERT_TRUE(temp_dir.isValid());
+
+  const QString filename = temp_dir.filePath(u"song.flac"_s);
+  QFile file(filename);
+  ASSERT_TRUE(file.open(QIODevice::ReadWrite));
+  ASSERT_TRUE(file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ReadGroup));
+
+  const QString replacement_filename = temp_dir.filePath(u"replacement.flac"_s);
+  QFile replacement_file(replacement_filename);
+  ASSERT_TRUE(replacement_file.open(QIODevice::WriteOnly));
+  replacement_file.close();
+  ASSERT_TRUE(replacement_file.setPermissions(QFileDevice::ReadOwner | QFileDevice::ExeOwner | QFileDevice::ReadOther | QFileDevice::ExeOther));
+  // QFile::rename() doesn't replace an existing file.
+  ASSERT_EQ(0, std::rename(QFile::encodeName(replacement_filename).constData(), QFile::encodeName(filename).constData()));
+
+  EXPECT_EQ(Utilities::FilePermissions(file), QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ReadGroup);
+
+}
+#endif
 
 TEST(UtilitiesTest, UrlForLog) {
 
@@ -641,6 +877,20 @@ TEST(UtilitiesTest, LRCFilename) {
 
 }
 
+// Regression test: the filename for saving a cover kept the "/" of artists like "AC/DC", so the file was in a subdirectory, and the letters which are not ASCII were removed instead of transliterated.
+TEST(UtilitiesTest, AlbumCoverFilename) {
+
+  EXPECT_EQ(u"acdc-back-in-black.jpg"_s, CoverUtils::AlbumCoverFilename(u"AC/DC"_s, u"Back in Black"_s, u"jpg"_s));
+  EXPECT_EQ(u"ab-cd.jpg"_s, CoverUtils::AlbumCoverFilename(u"A\\B"_s, u"C/D"_s, u"jpg"_s));
+  EXPECT_EQ(u"bjork-homogenic.jpg"_s, CoverUtils::AlbumCoverFilename(u"Bj\u00F6rk"_s, u"Homogenic"_s, u"jpg"_s));
+  EXPECT_EQ(u"artist-album"_s, CoverUtils::AlbumCoverFilename(u"Artist"_s, u"Album"_s, QString()));
+  // Transliterating can make path separators, which are removed too.
+  const QString filename = CoverUtils::AlbumCoverFilename(u"Artist"_s, u"Album \u00BD"_s, u"jpg"_s);
+  EXPECT_FALSE(filename.contains(u'/')) << filename.toStdString();
+  EXPECT_FALSE(filename.contains(u'\\')) << filename.toStdString();
+
+}
+
 // Regression test: IDs from streaming servers must not be able to make the cover cache filename write outside the cache directory.
 TEST(UtilitiesTest, CoverFilenameFromId) {
 
@@ -728,6 +978,23 @@ TEST(UtilitiesTest, CoverFilePathIsEmptyWhenDirectoryCantBeCreated) {
 
   EXPECT_TRUE(CoverUtils::CoverFilePath(options, Song::Source::Collection, u"Artist"_s, u"Album"_s, QString(), filename + u"/album"_s, QUrl(), u"jpg"_s).isEmpty());
   EXPECT_EQ(temp_dir.filePath(u"album/artist-album.jpg"_s), CoverUtils::CoverFilePath(options, Song::Source::Collection, u"Artist"_s, u"Album"_s, QString(), temp_dir.filePath(u"album"_s), QUrl(), u"jpg"_s));
+
+}
+
+// Regression test: the variables were replaced one after the other, so an artist named "%album" got the album in the cover filename.
+TEST(UtilitiesTest, CoverFilePathDoesNotReplaceVariablesInTags) {
+
+  QTemporaryDir temp_dir;
+  ASSERT_TRUE(temp_dir.isValid());
+
+  CoverOptions options;
+  options.cover_type = CoverOptions::CoverType::Album;
+  options.cover_filename = CoverOptions::CoverFilename::Pattern;
+  options.cover_pattern = u"%albumartist_%album_%artist"_s;
+  options.cover_lowercase = false;
+
+  EXPECT_EQ(temp_dir.filePath(u"%album_Title_%album.jpg"_s), CoverUtils::CoverFilePath(options, Song::Source::Collection, u"%album"_s, u"Title"_s, QString(), temp_dir.path(), QUrl(), u"jpg"_s));
+  EXPECT_EQ(temp_dir.filePath(u"Artist_%artist_Artist.jpg"_s), CoverUtils::CoverFilePath(options, Song::Source::Collection, u"Artist"_s, u"%artist"_s, QString(), temp_dir.path(), QUrl(), u"jpg"_s));
 
 }
 
@@ -882,6 +1149,95 @@ TEST(UtilitiesTest, CopyFileData) {
 
 }
 
+TEST(UtilitiesTest, IsWindowsReservedFilename) {
+
+  for (const QString &filename : {u"CON"_s, u"prn"_s, u"Aux.txt"_s, u"NUL.tar.gz"_s, u"COM1"_s, u"com9.flac"_s, u"LPT1"_s, u"COM\u00B9"_s, u"lpt\u00B3.m3u"_s}) {
+    EXPECT_TRUE(Utilities::IsWindowsReservedFilename(filename)) << filename.toStdString();
+  }
+  for (const QString &filename : {QString(), u"CONSOLE"_s, u"CON_"_s, u"COM10"_s, u"LPT"_s, u"xCON"_s, u"Nul Live"_s}) {
+    EXPECT_FALSE(Utilities::IsWindowsReservedFilename(filename)) << filename.toStdString();
+  }
+
+}
+
+TEST(UtilitiesTest, RemoveInvalidFilenamePrefix) {
+
+  EXPECT_EQ(u"hidden"_s, Utilities::RemoveInvalidFilenamePrefix(u".hidden"_s));
+  EXPECT_EQ(u"name . "_s, Utilities::RemoveInvalidFilenamePrefix(u" . .. name . "_s));
+  EXPECT_EQ(QString(), Utilities::RemoveInvalidFilenamePrefix(u".."_s));
+  EXPECT_EQ(u"a.b"_s, Utilities::RemoveInvalidFilenamePrefix(u"a.b"_s));
+
+}
+
+#ifdef Q_OS_WIN32
+// Regression test: paths longer than MAX_PATH were opened without the long path prefix, so an existing file was missing, and a directory had no key.
+TEST(UtilitiesTest, LongPathsOnWindows) {
+
+  QTemporaryDir temp_dir;
+  ASSERT_TRUE(temp_dir.isValid());
+  QString directory = temp_dir.path();
+  while (directory.length() <= 300) {
+    directory += u'/' + QString(50, u'a');
+  }
+  ASSERT_TRUE(QDir().mkpath(directory));
+  const QString filename = directory + u"/song.flac"_s;
+  const QString other_filename = directory + u"/other.flac"_s;
+  for (const QString &path : {filename, other_filename}) {
+    QFile file(path);
+    ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+  }
+
+  EXPECT_EQ(Utilities::FileIdentity::Same, Utilities::CompareFiles(filename, filename));
+  EXPECT_EQ(Utilities::FileIdentity::Different, Utilities::CompareFiles(filename, other_filename));
+  EXPECT_FALSE(Utilities::DirectoryKey(directory).isEmpty());
+  EXPECT_TRUE(Utilities::IsSameDirectory(directory, directory + u"/."_s));
+  EXPECT_TRUE(Utilities::PathIsInsideDirectory(filename, temp_dir.path()));
+
+}
+#endif
+
+TEST(UtilitiesTest, PathIsSameOrInsideDirectory) {
+
+  QTemporaryDir temp_dir;
+  ASSERT_TRUE(temp_dir.isValid());
+  const QDir root(temp_dir.path());
+  ASSERT_TRUE(root.mkpath(u"music/artist/album"_s));
+  ASSERT_TRUE(root.mkpath(u"other"_s));
+  const QString music = root.filePath(u"music"_s);
+  const QString album = root.filePath(u"music/artist/album"_s);
+  const QString song = root.filePath(u"music/artist/album/song.mp3"_s);
+  {
+    QFile file(song);
+    ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+  }
+
+  // Like IsSameDirectory() or PathIsInsideDirectory().
+  EXPECT_TRUE(Utilities::PathIsSameOrInsideDirectory(music, music));
+  EXPECT_TRUE(Utilities::PathIsSameOrInsideDirectory(root.filePath(u"other/../music/"_s), music));
+  EXPECT_TRUE(Utilities::PathIsSameOrInsideDirectory(album, music));
+  EXPECT_TRUE(Utilities::PathIsSameOrInsideDirectory(song, music));
+  EXPECT_FALSE(Utilities::PathIsSameOrInsideDirectory(music, album));
+  EXPECT_FALSE(Utilities::PathIsSameOrInsideDirectory(music, root.filePath(u"other"_s)));
+  EXPECT_FALSE(Utilities::PathIsSameOrInsideDirectory(root.filePath(u"music/missing"_s), music));
+  EXPECT_FALSE(Utilities::PathIsSameOrInsideDirectory(music, root.filePath(u"missing"_s)));
+  // A file is not the same directory as itself.
+  EXPECT_FALSE(Utilities::PathIsSameOrInsideDirectory(song, song));
+
+#ifndef Q_OS_WIN32
+  // A link to the directory is the directory, a link inside the directory to a directory outside it is not inside it.
+  ASSERT_TRUE(QFile::link(music, root.filePath(u"link_to_music"_s)));
+  ASSERT_TRUE(QFile::link(root.filePath(u"other"_s), root.filePath(u"music/link_to_other"_s)));
+  EXPECT_TRUE(Utilities::PathIsSameOrInsideDirectory(root.filePath(u"link_to_music"_s), music));
+  EXPECT_FALSE(Utilities::PathIsSameOrInsideDirectory(root.filePath(u"music/link_to_other"_s), music));
+#endif
+
+  // The same as the two functions together.
+  for (const QString &path : {music, album, song, root.filePath(u"other"_s), temp_dir.path()}) {
+    EXPECT_EQ(Utilities::IsSameDirectory(path, music) || Utilities::PathIsInsideDirectory(path, music), Utilities::PathIsSameOrInsideDirectory(path, music)) << path.toStdString();
+  }
+
+}
+
 TEST(UtilitiesTest, PathIsInsideDirectory) {
 
   QTemporaryDir temp_dir;
@@ -944,7 +1300,8 @@ TEST(UtilitiesTest, RemoveRecursiveRemovesReadOnlyFiles) {
   }
   ASSERT_TRUE(QFile::setPermissions(directory + u"/cd1/2.flac"_s, QFileDevice::ReadOwner | QFileDevice::ReadUser));
 
-  EXPECT_TRUE(Utilities::RemoveRecursive(directory));
+  QString error;
+  EXPECT_TRUE(Utilities::RemoveRecursive(directory, error)) << error.toStdString();
   EXPECT_FALSE(QFileInfo::exists(directory));
 
 }
@@ -975,17 +1332,278 @@ TEST(UtilitiesTest, RemoveRecursiveDoesNotFollowLinks) {
   ASSERT_TRUE(QFile::link(root.filePath(u"outside"_s), root.filePath(u"remove/link"_s)));
   ASSERT_TRUE(QFile::link(root.filePath(u"missing"_s), root.filePath(u"remove/broken_link"_s)));
 
-  EXPECT_TRUE(Utilities::RemoveRecursive(root.filePath(u"remove"_s)));
+  QString error;
+  EXPECT_TRUE(Utilities::RemoveRecursive(root.filePath(u"remove"_s), error)) << error.toStdString();
   EXPECT_FALSE(QFileInfo::exists(root.filePath(u"remove"_s)));
   EXPECT_TRUE(QFile::exists(outside_file));
   EXPECT_TRUE(QFile::exists(outside_subdir_file));
 
   // Removing a link to a directory only removes the link.
   ASSERT_TRUE(QFile::link(root.filePath(u"outside"_s), root.filePath(u"link"_s)));
-  EXPECT_TRUE(Utilities::RemoveRecursive(root.filePath(u"link"_s)));
+  EXPECT_TRUE(Utilities::RemoveRecursive(root.filePath(u"link"_s), error)) << error.toStdString();
   EXPECT_FALSE(QFileInfo(root.filePath(u"link"_s)).isSymLink());
   EXPECT_TRUE(QFile::exists(outside_file));
   EXPECT_TRUE(QFile::exists(outside_subdir_file));
+
+}
+
+// Regression test: the directory was removed with a path relative to itself, so with a relative path, everything in it was removed, but not the directory.
+TEST(UtilitiesTest, RemoveRecursiveWithRelativePath) {
+
+  QTemporaryDir temp_dir;
+  ASSERT_TRUE(temp_dir.isValid());
+  ASSERT_TRUE(QDir().mkpath(temp_dir.filePath(u"album/cd1"_s)));
+  {
+    QFile file(temp_dir.filePath(u"album/cd1/1.flac"_s));
+    ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+  }
+
+  const QString current_path = QDir::currentPath();
+  ASSERT_TRUE(QDir::setCurrent(temp_dir.path()));
+  const auto restore_current_path = qScopeGuard([&current_path]() { QDir::setCurrent(current_path); });
+
+  QString error;
+  EXPECT_TRUE(Utilities::RemoveRecursive(u"album"_s, error)) << error.toStdString();
+  EXPECT_FALSE(QFileInfo::exists(temp_dir.filePath(u"album"_s)));
+
+}
+
+// Regression test: when a file in the directory couldn't be removed, only the directory was reported, without the file and the reason.
+TEST(UtilitiesTest, RemoveRecursiveReportsTheEntryWhichCouldNotBeRemoved) {
+
+  QTemporaryDir temp_dir;
+  ASSERT_TRUE(temp_dir.isValid());
+
+  const QString directory = temp_dir.filePath(u"album"_s);
+  const QString locked_directory = directory + u"/cd1"_s;
+  ASSERT_TRUE(QDir().mkpath(locked_directory));
+  const QString filename = locked_directory + u"/1.flac"_s;
+  {
+    QFile file(filename);
+    ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+  }
+
+  // A file can't be removed from a directory which isn't writable.
+  const QFileDevice::Permissions permissions = QFile::permissions(locked_directory);
+  ASSERT_TRUE(QFile::setPermissions(locked_directory, QFileDevice::ReadOwner | QFileDevice::ExeOwner));
+  const auto restore_permissions = qScopeGuard([&locked_directory, permissions]() { QFile::setPermissions(locked_directory, permissions); });
+  if (QFileInfo(locked_directory).isWritable()) {
+    GTEST_SKIP() << "The directory is still writable, for example when running as root.";
+  }
+
+  QString reason;
+  EXPECT_FALSE(Utilities::RemoveFileAlsoReadOnly(filename, reason));
+  EXPECT_FALSE(reason.isEmpty());
+
+  QString error;
+  EXPECT_FALSE(Utilities::RemoveRecursive(directory, error));
+  EXPECT_TRUE(error.startsWith(QDir::toNativeSeparators(filename) + u": "_s)) << error.toStdString();
+  EXPECT_GT(error.size(), filename.size() + 2) << error.toStdString();
+  EXPECT_TRUE(QFile::exists(filename));
+
+}
+
+// Regression test: when the file couldn't be removed and it couldn't be checked whether it still exists, like when its directory can't be searched, it was reported as removed.
+TEST(UtilitiesTest, RemoveFileAlsoReadOnlyFailsWhenTheFileCantBeChecked) {
+
+  QTemporaryDir temp_dir;
+  ASSERT_TRUE(temp_dir.isValid());
+  const QString locked_directory = temp_dir.filePath(u"locked"_s);
+  ASSERT_TRUE(QDir().mkpath(locked_directory));
+  const QString filename = locked_directory + u"/1.flac"_s;
+  {
+    QFile file(filename);
+    ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+  }
+
+  {
+    // Without search permission, the file can't be removed, and lstat() fails with another error than that it doesn't exist.
+    const QFileDevice::Permissions permissions = QFile::permissions(locked_directory);
+    ASSERT_TRUE(QFile::setPermissions(locked_directory, QFileDevice::ReadOwner));
+    const auto restore_permissions = qScopeGuard([&locked_directory, permissions]() { QFile::setPermissions(locked_directory, permissions); });
+    if (QFileInfo(locked_directory).isWritable()) {
+      GTEST_SKIP() << "The directory is still writable, for example when running as root.";
+    }
+
+    QString error;
+    EXPECT_FALSE(Utilities::RemoveFileAlsoReadOnly(filename, error));
+    EXPECT_FALSE(error.isEmpty());
+  }
+  EXPECT_TRUE(QFile::exists(filename));
+
+  // Files which don't exist, also in a directory which doesn't exist, or below a file, are gone.
+  EXPECT_TRUE(Utilities::RemoveFileAlsoReadOnly(temp_dir.filePath(u"missing.flac"_s)));
+  EXPECT_TRUE(Utilities::RemoveFileAlsoReadOnly(temp_dir.filePath(u"missing/1.flac"_s)));
+  EXPECT_TRUE(Utilities::RemoveFileAlsoReadOnly(filename + u"/1.flac"_s));
+
+}
+#endif
+
+#ifdef Q_OS_LINUX
+namespace {
+
+// Locks or unlocks the file or directory like "chattr +i", which needs the CAP_LINUX_IMMUTABLE capability, and a filesystem which supports it.
+bool SetImmutable(const QString &filename, const bool immutable) {
+
+  const int fd = ::open(QFile::encodeName(filename).constData(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+  if (fd == -1) return false;
+  int flags = 0;
+  bool success = ::ioctl(fd, FS_IOC_GETFLAGS, &flags) == 0;
+  if (success) {
+    flags = immutable ? (flags | FS_IMMUTABLE_FL) : (flags & ~FS_IMMUTABLE_FL);
+    success = ::ioctl(fd, FS_IOC_SETFLAGS, &flags) == 0;
+  }
+  ::close(fd);
+  return success;
+
+}
+
+}  // namespace
+
+// Regression test: a locked file stopped removing the directory with only "Operation not permitted", which doesn't say why, since the permissions allow removing it.
+TEST(UtilitiesTest, RemoveRecursiveSaysWhenAFileIsLocked) {
+
+  QTemporaryDir temp_dir;
+  ASSERT_TRUE(temp_dir.isValid());
+  const QDir root(temp_dir.path());
+  ASSERT_TRUE(root.mkpath(u"album/locked"_s));
+  const QString filename = root.filePath(u"album/1.flac"_s);
+  const QString locked_directory = root.filePath(u"album/locked"_s);
+  const QString file_in_locked_directory = root.filePath(u"album/locked/2.flac"_s);
+  for (const QString &file : {filename, file_in_locked_directory}) {
+    QFile f(file);
+    ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+  }
+
+  if (!SetImmutable(filename, true)) {
+    GTEST_SKIP() << "Files can't be locked, it needs the CAP_LINUX_IMMUTABLE capability.";
+  }
+  const QScopeGuard unlock_file([&filename]() { SetImmutable(filename, false); });
+
+  // The locked file is not unlocked, it's kept, and the error says it's locked.
+  QString error;
+  EXPECT_FALSE(Utilities::RemoveFileAlsoReadOnly(filename, error));
+  EXPECT_TRUE(QFile::exists(filename));
+  EXPECT_EQ(u"It is locked."_s, error);
+
+  error.clear();
+  EXPECT_FALSE(Utilities::RemoveRecursive(root.filePath(u"album"_s), error));
+  EXPECT_TRUE(QFile::exists(filename));
+  EXPECT_EQ(QDir::toNativeSeparators(filename) + u": It is locked."_s, error);
+
+  // A file in a locked directory can't be removed either, the error says which directory is locked.
+  ASSERT_TRUE(SetImmutable(filename, false));
+  ASSERT_TRUE(SetImmutable(locked_directory, true));
+  const QScopeGuard unlock_directory([&locked_directory]() { SetImmutable(locked_directory, false); });
+  error.clear();
+  EXPECT_FALSE(Utilities::RemoveFileAlsoReadOnly(file_in_locked_directory, error));
+  EXPECT_TRUE(QFile::exists(file_in_locked_directory));
+  EXPECT_EQ(u"The directory %1 is locked."_s.arg(QDir::toNativeSeparators(locked_directory)), error);
+
+  // Without the locks, everything is removed.
+  ASSERT_TRUE(SetImmutable(locked_directory, false));
+  error.clear();
+  EXPECT_TRUE(Utilities::RemoveRecursive(root.filePath(u"album"_s), error)) << error.toStdString();
+
+}
+#endif
+
+#ifdef Q_OS_WIN32
+// Regression test: a read-only file which couldn't be removed, like when another program has it open, was left writable.
+TEST(UtilitiesTest, RemoveFileAlsoReadOnlyKeepsReadOnlyFileWhichCouldNotBeRemoved) {
+
+  QTemporaryDir temp_dir;
+  ASSERT_TRUE(temp_dir.isValid());
+  const QString filename = temp_dir.filePath(u"song.flac"_s);
+  {
+    QFile file(filename);
+    ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+  }
+  const QFileDevice::Permissions read_only_permissions = QFile::permissions(filename) & ~(QFileDevice::WriteOwner | QFileDevice::WriteUser | QFileDevice::WriteGroup | QFileDevice::WriteOther);
+  ASSERT_TRUE(QFile::setPermissions(filename, read_only_permissions));
+  ASSERT_FALSE(QFileInfo(filename).isWritable());
+
+  {
+    // Qt opens files without sharing the deletion, so the file can't be removed while it's open.
+    QFile open_file(filename);
+    ASSERT_TRUE(open_file.open(QIODevice::ReadOnly));
+    QString error;
+    EXPECT_FALSE(Utilities::RemoveFileAlsoReadOnly(filename, error));
+    EXPECT_FALSE(error.isEmpty());
+    EXPECT_TRUE(QFile::exists(filename));
+    EXPECT_FALSE(QFileInfo(filename).isWritable());
+  }
+
+  // When it's closed, the read-only file is removed.
+  EXPECT_TRUE(Utilities::RemoveFileAlsoReadOnly(filename));
+  EXPECT_FALSE(QFile::exists(filename));
+
+}
+
+// Regression test: only files were made writable, so a read-only directory, which Explorer makes of a directory with a custom icon, was left after the files in it were removed.
+TEST(UtilitiesTest, RemoveRecursiveRemovesReadOnlyDirectories) {
+
+  QTemporaryDir temp_dir;
+  ASSERT_TRUE(temp_dir.isValid());
+  const QDir root(temp_dir.path());
+  ASSERT_TRUE(root.mkpath(u"album/artwork"_s));
+  const QString desktop_ini = root.filePath(u"album/artwork/desktop.ini"_s);
+  {
+    QFile file(desktop_ini);
+    ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+    file.write("[.ShellClassInfo]\r\n");
+  }
+
+  // Like Explorer does for a custom icon, the directory is read-only, and desktop.ini is hidden and a system file.
+  const std::wstring native_desktop_ini = QDir::toNativeSeparators(desktop_ini).toStdWString();
+  ASSERT_TRUE(::SetFileAttributesW(native_desktop_ini.c_str(), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM));
+  for (const QString &directory : {root.filePath(u"album/artwork"_s), root.filePath(u"album"_s)}) {
+    const std::wstring native_directory = QDir::toNativeSeparators(directory).toStdWString();
+    const DWORD attributes = ::GetFileAttributesW(native_directory.c_str());
+    ASSERT_NE(INVALID_FILE_ATTRIBUTES, attributes);
+    ASSERT_TRUE(::SetFileAttributesW(native_directory.c_str(), attributes | FILE_ATTRIBUTE_READONLY));
+  }
+
+  QString error;
+  EXPECT_TRUE(Utilities::RemoveRecursive(root.filePath(u"album"_s), error)) << error.toStdString();
+  EXPECT_FALSE(QFileInfo::exists(root.filePath(u"album"_s)));
+
+}
+
+// Regression test: shortcuts were removed as links, which doesn't make them writable, so a read-only shortcut stopped removing the directory.
+TEST(UtilitiesTest, RemoveRecursiveRemovesReadOnlyShortcuts) {
+
+  QTemporaryDir temp_dir;
+  ASSERT_TRUE(temp_dir.isValid());
+  const QDir root(temp_dir.path());
+  ASSERT_TRUE(root.mkpath(u"album"_s));
+  ASSERT_TRUE(root.mkpath(u"other"_s));
+  const QString other_filename = root.filePath(u"other/1.flac"_s);
+  {
+    QFile file(other_filename);
+    ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+  }
+
+  // On Windows, QFile::link() creates shortcuts, QFileInfo has the type of their targets, so the shortcut to the directory is a directory.
+  const QString directory_shortcut = root.filePath(u"album/other.lnk"_s);
+  const QString file_shortcut = root.filePath(u"album/1.flac.lnk"_s);
+  ASSERT_TRUE(QFile::link(root.filePath(u"other"_s), directory_shortcut));
+  ASSERT_TRUE(QFile::link(other_filename, file_shortcut));
+  ASSERT_TRUE(QFileInfo(directory_shortcut).isShortcut());
+  ASSERT_TRUE(QFileInfo(directory_shortcut).isDir());
+  for (const QString &shortcut : {directory_shortcut, file_shortcut}) {
+    const std::wstring native_shortcut = QDir::toNativeSeparators(shortcut).toStdWString();
+    const DWORD attributes = ::GetFileAttributesW(native_shortcut.c_str());
+    ASSERT_NE(INVALID_FILE_ATTRIBUTES, attributes);
+    ASSERT_TRUE(::SetFileAttributesW(native_shortcut.c_str(), attributes | FILE_ATTRIBUTE_READONLY));
+  }
+
+  QString error;
+  EXPECT_TRUE(Utilities::RemoveRecursive(root.filePath(u"album"_s), error)) << error.toStdString();
+  EXPECT_FALSE(QFileInfo::exists(root.filePath(u"album"_s)));
+
+  // The shortcuts are not followed, the directory and the file they link to are kept.
+  EXPECT_TRUE(QFile::exists(other_filename));
 
 }
 #endif

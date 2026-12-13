@@ -326,7 +326,8 @@ void Organize::ProcessSomeFiles() {
     job.source_ = task.transcoded_filename_.isEmpty() ? task.song_info_.song_.url().toLocalFile() : task.transcoded_filename_;
     // The source of a transcoded file is a temporary file, which is removed below, so the original is removed instead.
     job.original_source_ = task.song_info_.song_.url().toLocalFile();
-    job.original_root_ = OriginalRoot(original_roots_, job.original_source_);
+    // The original root is only used for removing the directories left by moving the song.
+    if (!copy_) job.original_root_ = OriginalRootOfMovedSong(job.original_source_);
     job.destination_ = task.song_info_.new_filename_;
     job.metadata_ = song;
     job.overwrite_ = overwrite_;
@@ -370,7 +371,7 @@ void Organize::ProcessSomeFiles() {
         QFile::remove(task.transcoded_filename_);
       }
       if (!task.albumcover_filename_.isEmpty()) {
-        Utilities::RemoveTemporaryFile(task.albumcover_filename_);
+        Utilities::RemoveFileAlsoReadOnly(task.albumcover_filename_);
       }
       tasks_complete_++;
       continue;
@@ -417,7 +418,7 @@ void Organize::ProcessSomeFiles() {
       QFile::remove(task.transcoded_filename_);
     }
     if (!task.albumcover_filename_.isEmpty()) {
-      Utilities::RemoveTemporaryFile(task.albumcover_filename_);
+      Utilities::RemoveFileAlsoReadOnly(task.albumcover_filename_);
     }
 
     tasks_complete_++;
@@ -449,7 +450,7 @@ QString Organize::OriginalRoot(const QStringList &roots, const QString &filename
   const QString directory = QFileInfo(filename).absolutePath();
   QString original_root;
   for (const QString &root : roots) {
-    if (!Utilities::IsSameDirectory(directory, root) && !Utilities::PathIsInsideDirectory(directory, root)) continue;
+    if (!Utilities::PathIsSameOrInsideDirectory(directory, root)) continue;
     const QString canonical_root = QFileInfo(root).canonicalFilePath();
     if (canonical_root.length() > original_root.length()) {
       original_root = canonical_root;
@@ -457,6 +458,19 @@ QString Organize::OriginalRoot(const QStringList &roots, const QString &filename
   }
 
   return original_root;
+
+}
+
+QString Organize::OriginalRootOfMovedSong(const QString &filename) {
+
+  // OriginalRoot() uses the directory of the file, so the root is the same for all the files in the directory.
+  const QString directory = QFileInfo(filename).absolutePath();
+  QHash<QString, QString>::const_iterator it = original_root_by_directory_.constFind(directory);
+  if (it == original_root_by_directory_.cend()) {
+    it = original_root_by_directory_.insert(directory, OriginalRoot(original_roots_, filename));
+  }
+
+  return it.value();
 
 }
 
@@ -1112,7 +1126,7 @@ bool Organize::PrepareAlbumCover(Task &task, Song &song, MusicStorage::CopyJob &
     }
     // The file keeps its extension, the tag reader uses it to find the type of the file.
     filename = temp_directory + u"/song-"_s + QString::number(tasks_complete_) + u'.' + QFileInfo(original_filename).suffix();
-    Utilities::RemoveTemporaryFile(filename);
+    Utilities::RemoveFileAlsoReadOnly(filename);
     if (!QFile::copy(job.source_, filename)) {
       error_text = tr("Could not copy %1 for changing the album cover").arg(QDir::toNativeSeparators(original_filename));
       return false;

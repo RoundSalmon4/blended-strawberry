@@ -421,7 +421,7 @@ MainWindow::MainWindow(Application *app,
   }
 #endif
 
-  if (QGuiApplication::platformName() != "wayland"_L1) {
+  if (!QGuiApplication::platformName().startsWith("wayland"_L1)) {
     setWindowIcon(IconLoader::Load(u"strawberry"_s));
   }
 
@@ -3306,10 +3306,6 @@ void MainWindow::OpenSettingsDialog() {
   settings_dialog_->show();
   settings_dialog_->raise();
 
-}
-
-void MainWindow::OpenSettingsDialogAtPage(const SettingsDialog::Page page) {
-  settings_dialog_->OpenAtPage(page);
 }
 
 TagEditor *MainWindow::CreateTagEditor() {
