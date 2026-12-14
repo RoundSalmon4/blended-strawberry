@@ -29,6 +29,7 @@
 #include <QSortFilterProxyModel>
 #include <QSet>
 #include <QList>
+#include <QMap>
 #include <QMultiMap>
 #include <QVariant>
 #include <QString>
@@ -41,6 +42,7 @@
 
 #include "core/iconloader.h"
 #include "core/musicstorage.h"
+#include "core/filesystemmusicstorage.h"
 #include "core/deletefiles.h"
 #include "core/settings.h"
 #include "utilities/filemanagerutils.h"
@@ -59,6 +61,7 @@
 #include "constants/collectionsettings.h"
 
 using std::make_unique;
+using std::make_shared;
 using namespace Qt::Literals::StringLiterals;
 
 CollectionView::CollectionView(QWidget *parent)
@@ -200,15 +203,20 @@ void CollectionView::UpdateContextMenuActions(const bool has_selection) {
   action_rescan_songs_->setVisible(regular_editable > 0);
   action_rescan_songs_->setEnabled(regular_editable > 0);
 
+  // Nothing is selected when a divider was right-clicked, it can't be selected.
+  const bool has_selected_elements = regular_elements > 0;
+
   // Only when all selected items are editable
   action_organize_->setVisible(regular_elements == regular_editable);
-  action_organize_->setEnabled(regular_elements == regular_editable);
+  action_organize_->setEnabled(has_selected_elements && regular_elements == regular_editable);
   action_copy_to_device_->setVisible(regular_elements == regular_editable);
   // Also needs a connected device, IsEmptyChanged keeps it disabled while there is none.
-  action_copy_to_device_->setEnabled(regular_elements == regular_editable && device_manager_->connected_devices_model()->rowCount() > 0);
+  action_copy_to_device_->setEnabled(has_selected_elements && regular_elements == regular_editable && device_manager_->connected_devices_model()->rowCount() > 0);
+
+  action_show_in_browser_->setEnabled(has_selected_elements);
 
   action_delete_files_->setVisible(delete_files_);
-  action_delete_files_->setEnabled(delete_files_);
+  action_delete_files_->setEnabled(delete_files_ && has_selected_elements);
 
   action_show_in_various_->setVisible(has_selection);
   action_no_show_in_various_->setVisible(has_selection);
@@ -227,24 +235,25 @@ void CollectionView::SetShowInVarious(const bool on) {
   // We put through "Various Artists" changes one album at a time,
   // to make sure the old album node gets removed (due to all children removed), before the new one gets added
   QMultiMap<QString, QString> albums;
+  // The directories of the selected songs of each album, only the songs in them are changed, the album name can be of other albums in other directories.
+  QMap<QString, QStringList> album_directories;
   const SongList songs = GetSelectedSongs();
   for (const Song &song : songs) {
     if (albums.find(song.album(), song.artist()) == albums.end())
       albums.insert(song.album(), song.artist());
+    const QString directory = song.url().toString(QUrl::PreferLocalFile | QUrl::RemoveFilename);
+    if (!album_directories[song.album()].contains(directory)) {
+      album_directories[song.album()] << directory;
+    }
   }
 
   // If we have only one album and we are putting it into Various Artists, check to see
   // if there are other Artists in this album and prompt the user if they'd like them moved, too
-  if (on && albums.size() == 1) {
+  // The map has an entry for each artist of the album, so the selected songs can be of several artists.
+  if (on && albums.uniqueKeys().count() == 1) {
     const QString album = albums.cbegin().key();
-    const SongList all_of_album = backend_->GetSongsByAlbum(album);
-    QSet<QString> other_artists;
-    for (const Song &s : all_of_album) {
-      if (!albums.contains(album, s.artist()) && !other_artists.contains(s.artist())) {
-        other_artists.insert(s.artist());
-      }
-    }
-    if (other_artists.count() > 0) {
+    const QStringList other_artists = OtherArtistsOfAlbum(songs, backend_->GetSongsByAlbum(album));
+    if (!other_artists.isEmpty()) {
       if (QMessageBox::question(this, tr("There are other songs in this album"), tr("Would you like to move the other songs on this album to Various Artists as well?"), QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes) == QMessageBox::Yes) {
         for (const QString &s : other_artists) {
           albums.insert(album, s);
@@ -255,8 +264,29 @@ void CollectionView::SetShowInVarious(const bool on) {
 
   const QSet<QString> albums_set = QSet<QString>(albums.keyBegin(), albums.keyEnd());
   for (const QString &album : albums_set) {
-    backend_->ForceCompilation(album, albums.values(album), on);
+    backend_->ForceCompilation(album, albums.values(album), album_directories.value(album), on);
   }
+
+}
+
+QStringList CollectionView::OtherArtistsOfAlbum(const SongList &selected_songs, const SongList &album_songs) {
+
+  // Songs of an album with the same name in another directory are of another album, like when compilations are detected, for example "Greatest Hits" of another artist.
+  QSet<QString> directories;
+  QSet<QString> artists;
+  for (const Song &song : selected_songs) {
+    directories << song.url().toString(QUrl::PreferLocalFile | QUrl::RemoveFilename);
+    artists << song.artist();
+  }
+
+  QStringList other_artists;
+  for (const Song &song : album_songs) {
+    if (artists.contains(song.artist()) || other_artists.contains(song.artist())) continue;
+    if (!directories.contains(song.url().toString(QUrl::PreferLocalFile | QUrl::RemoveFilename))) continue;
+    other_artists << song.artist();
+  }
+
+  return other_artists;
 
 }
 
@@ -323,8 +353,12 @@ void CollectionView::CopyToDevice() {
 
   copy_to_device_dialog_->SetDestinationModel(device_manager_->connected_devices_model(), true);
   copy_to_device_dialog_->SetCopy(true);
-  copy_to_device_dialog_->SetSongs(GetSelectedSongs());
-  copy_to_device_dialog_->show();
+  if (copy_to_device_dialog_->SetSongs(GetSelectedSongs())) {
+    copy_to_device_dialog_->show();
+  }
+  else {
+    copy_to_device_dialog_->ShowNoSongsWarning();
+  }
 
 }
 
@@ -358,10 +392,11 @@ void CollectionView::Delete() {
       files << filename;
     }
   }
+  if (songs.isEmpty()) return;
   if (DeleteConfirmationDialog::warning(files) != QDialogButtonBox::Yes) return;
 
-  // We can cheat and always take the storage of the first directory, since they'll all be FilesystemMusicStorage in a collection and deleting doesn't check the actual directory.
-  SharedPtr<MusicStorage> storage = collection_model()->directory_model()->index(0, 0).data(MusicStorage::Role_Storage).value<SharedPtr<MusicStorage>>();
+  // Deleting only uses the paths of the files, not the collection directory, the storage of a collection directory can be gone when the dialog was answered, like when it was the only one and it was removed.
+  SharedPtr<MusicStorage> storage = make_shared<FilesystemMusicStorage>(backend_->source(), u"/"_s);
 
   DeleteFiles *delete_files = new DeleteFiles(task_manager_, storage, true);
   QObject::connect(delete_files, &DeleteFiles::Finished, this, &CollectionView::DeleteFilesFinished);

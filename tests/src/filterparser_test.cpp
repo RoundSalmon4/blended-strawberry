@@ -62,7 +62,7 @@ TEST(FilterParserTest, ToolTipListsAllFields) {
   const QRegularExpressionMatch fields_match = fields_regex.match(tooltip);
   ASSERT_TRUE(fields_match.hasMatch());
   const QStringList fields = fields_match.captured(1).split(u", "_s);
-  const QStringList expected_fields = QStringList() << u"album"_s << u"albumartist"_s << u"albumartistsort"_s << u"albumsort"_s << u"artist"_s << u"artistsort"_s << u"bitdepth"_s << u"bitrate"_s << u"comment"_s << u"composer"_s << u"composersort"_s << u"filename"_s << u"genre"_s << u"grouping"_s << u"length"_s << u"originalyear"_s << u"performer"_s << u"performersort"_s << u"playcount"_s << u"rating"_s << u"samplerate"_s << u"skipcount"_s << u"title"_s << u"titlesort"_s << u"track"_s << u"url"_s << u"year"_s;
+  const QStringList expected_fields = QStringList() << u"album"_s << u"albumartist"_s << u"albumartistsort"_s << u"albumsort"_s << u"artist"_s << u"artistsort"_s << u"bitdepth"_s << u"bitrate"_s << u"comment"_s << u"compilation"_s << u"composer"_s << u"composersort"_s << u"disc"_s << u"filename"_s << u"filetype"_s << u"genre"_s << u"grouping"_s << u"length"_s << u"originalyear"_s << u"performer"_s << u"performersort"_s << u"playcount"_s << u"rating"_s << u"samplerate"_s << u"skipcount"_s << u"title"_s << u"titlesort"_s << u"track"_s << u"url"_s << u"year"_s;
   EXPECT_EQ(expected_fields, fields);
 
   EXPECT_FALSE(tooltip.contains("font-weight:italic"_L1));
@@ -105,6 +105,33 @@ TEST(FilterParserTest, QuoteValueRoundTrip) {
   const QString title = u"A \"quoted\" \\ title\\"_s;
   EXPECT_TRUE(Accepts(u"title:"_s + FilterParser::QuoteValue(title), SongWithTitle(title)));
   EXPECT_FALSE(Accepts(u"title:"_s + FilterParser::QuoteValue(title), SongWithTitle(u"A quoted title"_s)));
+
+}
+
+// The search for an artist and album, like when showing a song from the playlist in the collection.
+TEST(FilterParserTest, QuoteValueArtistAndAlbum) {
+
+  const auto song = [](const QString &artist, const QString &album) {
+    Song artist_album_song;
+    artist_album_song.set_artist(artist);
+    artist_album_song.set_album(album);
+    return artist_album_song;
+  };
+  const auto filter = [](const QString &artist, const QString &album) {
+    return QString(u"artist:"_s + FilterParser::QuoteValue(artist) + u" album:"_s + FilterParser::QuoteValue(album));
+  };
+
+  EXPECT_TRUE(Accepts(filter(u"Simon (and) Garfunkel"_s, u"Live - OR \"Not\""_s), song(u"Simon (and) Garfunkel"_s, u"Live - OR \"Not\""_s)));
+  // All the words have to be in the same field.
+  EXPECT_FALSE(Accepts(filter(u"Pink Floyd"_s, u"The Wall"_s), song(u"Pink"_s, u"The Wall Floyd"_s)));
+  // An empty value is ignored, the other field is still searched.
+  EXPECT_TRUE(Accepts(filter(QString(), u"The Wall"_s), song(u"Pink Floyd"_s, u"The Wall"_s)));
+  EXPECT_FALSE(Accepts(filter(QString(), u"The Wall"_s), song(u"Pink Floyd"_s, u"Animals"_s)));
+  EXPECT_TRUE(Accepts(filter(u"Pink Floyd"_s, QString()), song(u"Pink Floyd"_s, u"Animals"_s)));
+
+  // Without quotes, only the first word is searched for in the field, and the album is searched for as the artist when the artist is empty.
+  EXPECT_TRUE(Accepts(u"artist:Pink Floyd album:The Wall"_s, song(u"Pink"_s, u"The Wall Floyd"_s)));
+  EXPECT_FALSE(Accepts(u"artist: album:Animals"_s, song(u"Pink Floyd"_s, u"Animals"_s)));
 
 }
 
@@ -383,6 +410,63 @@ TEST(FilterParserTest, ClosingParenthesisWithoutOpeningParenthesisIsIgnored) {
   // A closing parenthesis in quotes is part of the value.
   EXPECT_TRUE(Accepts(u"\"foo)\""_s, SongWithTitle(u"foo)"_s)));
   EXPECT_FALSE(Accepts(u"\"foo)\""_s, SongWithTitle(u"foo"_s)));
+
+}
+
+// "Search for this" in the collection searches a container with the equal operator and a quoted value, which finds the songs without the tag for an unknown container, and not the songs which only contain the text.
+TEST(FilterParserTest, EqualOperatorWithQuotedValue) {
+
+  EXPECT_TRUE(Accepts(u"title:=\"\""_s, SongWithTitle(QString())));
+  EXPECT_FALSE(Accepts(u"title:=\"\""_s, SongWithTitle(u"Live"_s)));
+  EXPECT_TRUE(Accepts(u"title:=\"Live\""_s, SongWithTitle(u"live"_s)));
+  EXPECT_FALSE(Accepts(u"title:=\"Live\""_s, SongWithTitle(u"Alive"_s)));
+  EXPECT_TRUE(Accepts(u"title:=\"12\\\" Mix\""_s, SongWithTitle(u"12\" Mix"_s)));
+
+}
+
+// Regression test: "Search for this" in the collection searched the disc, file type and format containers as free text, there were no fields for the disc and the file type.
+TEST(FilterParserTest, DiscAndFileTypeFields) {
+
+  Song song;
+  song.set_disc(2);
+  song.set_filetype(Song::FileType::FLAC);
+  song.set_samplerate(44100);
+  song.set_bitdepth(16);
+
+  EXPECT_TRUE(Accepts(u"disc:2"_s, song));
+  EXPECT_FALSE(Accepts(u"disc:<=1"_s, song));
+  EXPECT_TRUE(Accepts(u"filetype:=\"FLAC\""_s, song));
+  EXPECT_FALSE(Accepts(u"filetype:=\"MP3\""_s, song));
+  EXPECT_TRUE(Accepts(u"filetype:=\"FLAC\" samplerate:44100 bitdepth:16"_s, song));
+  EXPECT_FALSE(Accepts(u"filetype:=\"FLAC\" samplerate:44100 bitdepth:<=0"_s, song));
+
+  // A song without a disc number is shown as the first disc.
+  song.set_disc(-1);
+  EXPECT_TRUE(Accepts(u"disc:<=1"_s, song));
+
+  // The file type isn't searched as free text.
+  EXPECT_FALSE(Accepts(u"FLAC"_s, song));
+
+}
+
+// Regression test: "Search for this" on "Various artists" in the collection searched the album artist of one of its songs, there was no field for compilations.
+TEST(FilterParserTest, CompilationField) {
+
+  Song song;
+  song.set_albumartist(u"Some artist"_s);
+  EXPECT_FALSE(Accepts(u"compilation:1"_s, song));
+  EXPECT_TRUE(Accepts(u"compilation:0"_s, song));
+
+  song.set_compilation(true);
+  EXPECT_TRUE(Accepts(u"compilation:1"_s, song));
+  EXPECT_FALSE(Accepts(u"compilation:0"_s, song));
+
+  // Detected compilations are shown under "Various artists" too, unless the compilation is turned off.
+  song.set_compilation(false);
+  song.set_compilation_detected(true);
+  EXPECT_TRUE(Accepts(u"compilation:1"_s, song));
+  song.set_compilation_off(true);
+  EXPECT_FALSE(Accepts(u"compilation:1"_s, song));
 
 }
 

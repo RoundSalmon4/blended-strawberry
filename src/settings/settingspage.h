@@ -32,7 +32,6 @@
 #include <QString>
 #include <QSettings>
 
-#include "core/logging.h"
 #include "core/settings.h"
 #include "constants/notificationssettings.h"
 
@@ -69,6 +68,8 @@ class SettingsPage : public QWidget {
 
   // The dialog that this page belongs to.
   SettingsDialog *dialog() const { return dialog_; }
+
+  bool exiting() const;
 
   void set_changed() { changed_ = true; }
 

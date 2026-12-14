@@ -58,6 +58,7 @@
 #include "osd/osdbase.h"
 #include "playlist/playlist.h"
 #include "playlist/playlistitem.h"
+#include "collection/collectionfilteroptions.h"
 #include "settings/settingsdialog.h"
 #include "constants/behavioursettings.h"
 #include "covermanager/albumcoverloaderresult.h"
@@ -171,7 +172,7 @@ class MainWindow : public QMainWindow, public PlatformInterface {
   void PlaylistQueuePlayNext();
   void PlaylistSkip();
   void PlaylistRemoveCurrent();
-  void PlaylistEditFinished(const int playlist_id, const QModelIndex &idx);
+  void PlaylistEditFinished(const int playlist_id, const QModelIndex &idx, const QVariant &value);
   void PlaylistClearCurrent();
   void RescanSongs();
   void EditTracks();
@@ -196,6 +197,7 @@ class MainWindow : public QMainWindow, public PlatformInterface {
   void ShowInCollection();
 
   void ChangeCollectionFilterMode(QAction *action);
+  void CollectionFilterModeChanged(const CollectionFilterOptions::FilterMode filter_mode);
 
   void PlayIndex(const QModelIndex &idx, Playlist::AutoScroll autoscroll);
   void PlaylistDoubleClick(const QModelIndex &idx);
@@ -340,6 +342,8 @@ class MainWindow : public QMainWindow, public PlatformInterface {
 
   bool IsActivePlaylistCurrentRow(const int row) const;
   QModelIndex PlaylistMenuIndex() const;
+
+  void SetSelectionColumnValue(const Playlist::Column column, const QVariant &value, const int edited_row = -1);
 
 #ifdef HAVE_DBUS
   void UpdateTaskbarProgress(const bool visible, const double progress = 0);

@@ -64,7 +64,7 @@ namespace {
 
 std::filesystem::path FilesystemPath(const QString &filename) {
 #ifdef Q_OS_WIN
-  return std::filesystem::path(filename.toStdWString());
+  return std::filesystem::path(Utilities::LongNativePath(filename).toStdWString());
 #else
   return std::filesystem::path(QFile::encodeName(filename).toStdString());
 #endif
@@ -80,7 +80,9 @@ bool RenameFile(const QString &source, const QString &destination) {
 
   // An existing destination is not replaced, also one created by another process at the same time, so the renames are atomic, and fail when the destination exists.
 #ifdef Q_OS_WIN
-  return ::MoveFileExW(reinterpret_cast<const wchar_t*>(QDir::toNativeSeparators(source).utf16()), reinterpret_cast<const wchar_t*>(QDir::toNativeSeparators(destination).utf16()), 0) != 0;
+  const QString source_path = Utilities::LongNativePath(source);
+  const QString destination_path = Utilities::LongNativePath(destination);
+  return ::MoveFileExW(reinterpret_cast<const wchar_t*>(source_path.utf16()), reinterpret_cast<const wchar_t*>(destination_path.utf16()), 0) != 0;
 #else
   const QByteArray source_path = QFile::encodeName(source);
   const QByteArray destination_path = QFile::encodeName(destination);
@@ -156,7 +158,9 @@ bool RenameToSameEntry(const QString &source, const QString &destination, QStrin
 bool RenameFileReplacing(const QString &source, const QString &destination) {
 
 #ifdef Q_OS_WIN
-  return ::MoveFileExW(reinterpret_cast<const wchar_t*>(QDir::toNativeSeparators(source).utf16()), reinterpret_cast<const wchar_t*>(QDir::toNativeSeparators(destination).utf16()), MOVEFILE_REPLACE_EXISTING) != 0;
+  const QString source_path = Utilities::LongNativePath(source);
+  const QString destination_path = Utilities::LongNativePath(destination);
+  return ::MoveFileExW(reinterpret_cast<const wchar_t*>(source_path.utf16()), reinterpret_cast<const wchar_t*>(destination_path.utf16()), MOVEFILE_REPLACE_EXISTING) != 0;
 #else
   return ::rename(QFile::encodeName(source).constData(), QFile::encodeName(destination).constData()) == 0;
 #endif
@@ -438,6 +442,13 @@ bool FilesystemMusicStorage::CopyToStorage(const CopyJob &job, QString &error_te
     return false;
   }
   const bool dest_is_src = dest_identity == Utilities::FileIdentity::Same;
+
+  // This must be checked before comparing the files, since QFileInfo finds that two files are the same when neither of them exists, then the song would be reported as copied.
+  if (!src.exists()) {
+    error_text = QObject::tr("File %1 does not exist.").arg(src.absoluteFilePath());
+    qLog(Error) << error_text;
+    return false;
+  }
 
   // Don't do anything if the destination is the source through another path, like a link to it.
   // Since Qt 6.13, QFileInfo also finds that paths which only differ in case are the same file on case-insensitive filesystems, these are the same entry, which is handled below.

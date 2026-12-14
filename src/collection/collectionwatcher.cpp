@@ -132,6 +132,8 @@ CollectionWatcher::CollectionWatcher(const Song::Source source,
       fs_watcher_(new FileSystemWatcherQt(this)),
 #endif
       original_thread_(nullptr),
+      rejected_filesystems_(kRejectedFileSystems),
+      collection_directory_paths_read_(false),
       scan_on_startup_(true),
       monitor_(true),
       song_tracking_(false),
@@ -445,10 +447,8 @@ void CollectionWatcher::ScanTransaction::CommitNewOrUpdatedSongs() {
     readded_songs.clear();
   }
 
-  for (const CollectionSubdirectory &subdir : std::as_const(deleted_subdirs)) {
-    if (watcher_->watched_dirs_.contains(dir_id_)) {
-      watcher_->RemoveWatch(watcher_->watched_dirs_[dir_id_], subdir);
-    }
+  if (!deleted_subdirs.isEmpty() && watcher_->watched_dirs_.contains(dir_id_)) {
+    watcher_->RemoveWatches(watcher_->watched_dirs_[dir_id_], deleted_subdirs);
   }
   deleted_subdirs.clear();
 
@@ -585,14 +585,14 @@ void CollectionWatcher::AddDirectory(const CollectionDirectory &dir, const Colle
     const QFileInfo path_info(dir.path);
     if (path_info.isSymbolicLink()) {
       const QStorageInfo storage_info(path_info.symLinkTarget());
-      if (kRejectedFileSystems.contains(storage_info.fileSystemType())) {
+      if (rejected_filesystems_.contains(storage_info.fileSystemType())) {
         qLog(Warning) << "Ignoring collection directory path" << dir.path << "which is a symbolic link to path" << path_info.symLinkTarget() << "with rejected filesystem type" << storage_info.fileSystemType();
         return;
       }
     }
     else {
       const QStorageInfo storage_info(dir.path);
-      if (kRejectedFileSystems.contains(storage_info.fileSystemType())) {
+      if (rejected_filesystems_.contains(storage_info.fileSystemType())) {
         qLog(Warning) << "Ignoring collection directory path" << dir.path << "with rejected filesystem type" << storage_info.fileSystemType();
         return;
       }
@@ -602,6 +602,7 @@ void CollectionWatcher::AddDirectory(const CollectionDirectory &dir, const Colle
   CancelStop();
 
   watched_dirs_[dir.id] = dir;
+  collection_directory_paths_read_ = false;
 
   if (subdirs.isEmpty()) {
     // This is a new directory that we've never seen before. Scan it fully.
@@ -611,6 +612,7 @@ void CollectionWatcher::AddDirectory(const CollectionDirectory &dir, const Colle
     transaction.AddToProgressMax(files_count);
     ScanSubdirectory(dir, dir.path, CollectionSubdirectory(), files_count, transaction);
     last_scan_time_ = QDateTime::currentSecsSinceEpoch();
+    RescanLinksToAddedDirectory(dir);
   }
   else {
     if (monitor_) {
@@ -646,59 +648,51 @@ void CollectionWatcher::ScanSubdirectory(const CollectionDirectory &dir, const Q
     t.AddToProgress(files_count);
     return;
   }
-  t.MarkPathScanned(path);
 
   const QFileInfo path_info(path);
 
   // A directory reached through a link to a directory above it was scanned before, also when it's not a link itself, it's handled like a directory which doesn't exist anymore, so the songs and subdirectories found through the link are removed.
   // The collection directory itself can be a link to a directory above it.
   const bool inside_link_to_parent_directory = path != dir.path && IsInsideLinkToParentDirectory(dir.path, path);
-  const bool path_exists = path_info.exists() && !inside_link_to_parent_directory;
-  const qint64 path_mtime = path_exists && path_info.lastModified().isValid() ? path_info.lastModified().toSecsSinceEpoch() : 0;
+  // The collection directory can be spelled differently than on disk, but a directory below it with another case than on disk was renamed, it's handled like a directory which doesn't exist anymore, the directory with the name on disk is a new directory.
+  // The same for a directory reached through a link to a collection directory, also when the link was scanned before that directory was added to the collection.
+  const bool inside_link_to_collection_directory = path != dir.path && !inside_link_to_parent_directory && IsInsideLinkToCollectionDirectory(dir.path, path);
+  const bool path_found = path_info.exists() && !inside_link_to_parent_directory && !inside_link_to_collection_directory;
+  const qint64 path_found_mtime = path_found && path_info.lastModified().isValid() ? path_info.lastModified().toSecsSinceEpoch() : 0;
 
   if (inside_link_to_parent_directory) {
     qLog(Warning) << "Ignoring" << path << "which is in a symbolic link to a directory above it";
   }
+  else if (inside_link_to_collection_directory) {
+    qLog(Debug) << "Ignoring" << path << "which is in a symbolic link to a collection directory";
+  }
   else if (path_info.isSymLink()) {
     const QString real_path = path_info.symLinkTarget();
     const QStorageInfo storage_info(real_path);
-    if (kRejectedFileSystems.contains(storage_info.fileSystemType())) {
+    if (rejected_filesystems_.contains(storage_info.fileSystemType())) {
       qLog(Warning) << "Ignoring symbolic link" << path << "which links to" << real_path << "with rejected filesystem type" << storage_info.fileSystemType();
       return;
-    }
-    // Do not scan symlinked dirs that are already in collection
-    for (const CollectionDirectory &i : std::as_const(watched_dirs_)) {
-      if (real_path == i.path || real_path.startsWith(i.path + u'/')) {
-        return;
-      }
     }
   }
   else {
     const QStorageInfo storage_info(path);
-    if (kRejectedFileSystems.contains(storage_info.fileSystemType())) {
+    if (rejected_filesystems_.contains(storage_info.fileSystemType())) {
       qLog(Warning) << "Ignoring path" << path << "with rejected filesystem type" << storage_info.fileSystemType();
       return;
     }
   }
 
-  bool songs_missing_fingerprint = false;
-  bool songs_missing_loudness_characteristics = false;
-#ifdef HAVE_SONGTRACKING
-  if (song_tracking_) {
-    songs_missing_fingerprint = t.HasSongsWithMissingFingerprint(path);
-  }
-#endif
-#ifdef HAVE_EBUR128
-  if (song_ebur128_loudness_analysis_) {
-    songs_missing_loudness_characteristics = t.HasSongsWithMissingLoudnessCharacteristics(path);
-  }
-#endif
-
-  if (!t.ignores_mtime() && !force_noincremental && t.is_incremental() && path_mtime != 0 && subdir.mtime == path_mtime && !songs_missing_fingerprint && !songs_missing_loudness_characteristics) {
+  if (!force_noincremental && IsDirectoryUnchanged(t, path, subdir.mtime, path_found_mtime)) {
     // The directory hasn't changed since last time
     t.AddToProgress(files_count);
     return;
   }
+
+  // A directory which was renamed to another case keeps its modification time, but its parent was changed, which scans it again when it's not spelled as on disk anymore.
+  // So the spelling is only compared for a changed directory, and an unchanged directory is not marked as scanned.
+  t.MarkPathScanned(path);
+  const bool path_exists = path_found && (path == dir.path || IsSpelledAsOnDisk(dir.path, path, t.directory_entries_));
+  const qint64 path_mtime = path_exists ? path_found_mtime : 0;
 
   QMap<QString, QStringList> album_art;
   // The modification times of the covers, which are read once for all the songs in the directory.
@@ -712,9 +706,10 @@ void CollectionWatcher::ScanSubdirectory(const CollectionDirectory &dir, const Q
   // If a directory is moved then only its parent gets a changed notification, so we need to look and see if any of our children don't exist anymore.
   // If one has been removed, "rescan" it to get the deleted songs
   // The same for a child which was replaced by a link to a directory above it, it's ignored now, and the directory iterator skips it since it's known.
+  // The same for a child which was renamed to another case on a case-insensitive filesystem, it still exists with the old name, and for the children of a directory which doesn't exist.
   const CollectionSubdirectoryList previous_subdirs = t.GetImmediateSubdirs(path);
   for (const CollectionSubdirectory &prev_subdir : previous_subdirs) {
-    if ((!QFile::exists(prev_subdir.path) || inside_link_to_parent_directory || IsInsideLinkToParentDirectory(dir.path, prev_subdir.path)) && prev_subdir.path != path) {
+    if ((!path_exists || !QFile::exists(prev_subdir.path) || IsInsideLinkToParentDirectory(dir.path, prev_subdir.path) || IsInsideLinkToCollectionDirectory(dir.path, prev_subdir.path) || !IsSpelledAsOnDisk(dir.path, prev_subdir.path, t.directory_entries_)) && prev_subdir.path != path) {
       ScanSubdirectory(dir, prev_subdir.path, prev_subdir, 0, t, true);
     }
   }
@@ -731,7 +726,7 @@ void CollectionWatcher::ScanSubdirectory(const CollectionDirectory &dir, const Q
 
       if (child_fileinfo.isSymLink()) {
         const QStorageInfo storage_info(child_fileinfo.symLinkTarget());
-        if (kRejectedFileSystems.contains(storage_info.fileSystemType())) {
+        if (rejected_filesystems_.contains(storage_info.fileSystemType())) {
           qLog(Warning) << "Ignoring symbolic link" << child_filepath << "which links to" << child_fileinfo.symLinkTarget() << "with rejected filesystem type" << storage_info.fileSystemType();
           continue;
         }
@@ -1198,6 +1193,54 @@ bool CollectionWatcher::IsInsideLinkToParentDirectory(const QString &root_path, 
 
 }
 
+bool CollectionWatcher::IsInsideLinkToCollectionDirectory(const QString &root_path, const QString &path) const {
+
+  // Only paths with a link below the collection directory are checked, the collection directory itself can be a link, or be in another collection directory.
+  const QString clean_root_path = QDir::cleanPath(root_path);
+  const QString root_prefix = clean_root_path.endsWith(u'/') ? clean_root_path : clean_root_path + u'/';
+  bool has_link = false;
+  for (QString component_path = QDir::cleanPath(path); component_path != clean_root_path && component_path.startsWith(root_prefix); component_path = QFileInfo(component_path).path()) {
+    const QFileInfo fileinfo(component_path);
+    if (fileinfo.isSymLink() || fileinfo.isJunction()) {
+      has_link = true;
+      break;
+    }
+  }
+  if (!has_link) return false;
+
+  // The path with the links resolved, so a directory in a link to a directory which contains a collection directory is found too.
+  const QString canonical_path = QFileInfo(path).canonicalFilePath();
+  if (canonical_path.isEmpty()) return false;
+
+  const QStringList &collection_paths = CollectionDirectoryPaths();
+  return std::any_of(collection_paths.begin(), collection_paths.end(), [&canonical_path](const QString &collection_path) {
+    return canonical_path == collection_path || canonical_path.startsWith(collection_path.endsWith(u'/') ? collection_path : collection_path + u'/');
+  });
+
+}
+
+const QStringList &CollectionWatcher::CollectionDirectoryPaths() const {
+
+  if (collection_directory_paths_read_) return collection_directory_paths_;
+
+  // The collection directories are added to the watcher one by one when the collection is loaded, the directories which are added later are read from the database.
+  // A directory is added to the database before it's added to the watcher, and removed from the database before it's removed from the watcher, then they're read again.
+  CollectionDirectoryList dirs = watched_dirs_.values();
+  if (backend_) dirs << backend_->GetAllDirectories();
+
+  collection_directory_paths_.clear();
+  for (const CollectionDirectory &dir : std::as_const(dirs)) {
+    const QString path = QDir::cleanPath(dir.path);
+    if (!collection_directory_paths_.contains(path)) collection_directory_paths_ << path;
+    const QString canonical_path = QFileInfo(path).canonicalFilePath();
+    if (!canonical_path.isEmpty() && !collection_directory_paths_.contains(canonical_path)) collection_directory_paths_ << canonical_path;
+  }
+  collection_directory_paths_read_ = true;
+
+  return collection_directory_paths_;
+
+}
+
 QString CollectionWatcher::PathKey(const QString &filename) {
 
   // Not normalized, so files which only differ in Unicode normalization form are different, the media filenames from the CUE sheets are resolved to the names on disk with OnDiskFilename().
@@ -1205,7 +1248,7 @@ QString CollectionWatcher::PathKey(const QString &filename) {
 
 }
 
-QHash<QString, QString> CollectionWatcher::FindCueSheets(const QStringList &cue_files, const QString &path, QSet<QString> &unreadable_cue_sheets, QHash<QString, QStringList> &directory_entries) const {
+QHash<QString, QString> CollectionWatcher::FindCueSheets(const QStringList &cue_files, const QString &path, QSet<QString> &unreadable_cue_sheets, QHash<QString, QSet<QString>> &directory_entries) const {
 
   QHash<QString, QString> cue_sheets;
   QHash<QString, int> cue_sheet_priorities;
@@ -1244,7 +1287,19 @@ QHash<QString, QString> CollectionWatcher::FindCueSheets(const QStringList &cue_
 
 }
 
-QString CollectionWatcher::OnDiskFilename(const QString &filename, QHash<QString, QStringList> &directory_entries) {
+const QSet<QString> &CollectionWatcher::DirectoryEntries(const QString &path, QHash<QString, QSet<QString>> &directory_entries) {
+
+  QHash<QString, QSet<QString>>::iterator it = directory_entries.find(path);
+  if (it == directory_entries.end()) {
+    const QStringList entries = QDir(path).entryList(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot, QDir::Unsorted);
+    it = directory_entries.insert(path, QSet<QString>(entries.constBegin(), entries.constEnd()));
+  }
+
+  return it.value();
+
+}
+
+QString CollectionWatcher::OnDiskFilename(const QString &filename, QHash<QString, QSet<QString>> &directory_entries) {
 
   // When the file doesn't exist with this name, it's either missing, or a different file on a case-sensitive filesystem.
   if (!QFileInfo::exists(filename)) return filename;
@@ -1253,7 +1308,7 @@ QString CollectionWatcher::OnDiskFilename(const QString &filename, QHash<QString
 
 }
 
-QString CollectionWatcher::OnDiskPath(const QString &path, QHash<QString, QStringList> &directory_entries) {
+QString CollectionWatcher::OnDiskPath(const QString &path, QHash<QString, QSet<QString>> &directory_entries) {
 
   // Every component of the path is resolved, also the directories, for example an absolute path in a CUE sheet with a directory in another Unicode normalization form.
   const QFileInfo fileinfo(path);
@@ -1264,11 +1319,7 @@ QString CollectionWatcher::OnDiskPath(const QString &path, QHash<QString, QStrin
   const QString parent_on_disk = QDir(parent).isRoot() ? parent : OnDiskPath(parent, directory_entries);
   const QString parent_prefix = parent_on_disk.endsWith(u'/') ? parent_on_disk : parent_on_disk + QLatin1Char('/');
 
-  QHash<QString, QStringList>::const_iterator it = directory_entries.constFind(parent_on_disk);
-  if (it == directory_entries.constEnd()) {
-    it = directory_entries.insert(parent_on_disk, QDir(parent_on_disk).entryList(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot));
-  }
-  const QStringList &entries = it.value();
+  const QSet<QString> &entries = DirectoryEntries(parent_on_disk, directory_entries);
 
   if (entries.contains(name)) return parent_prefix + name;
 
@@ -1286,7 +1337,22 @@ QString CollectionWatcher::OnDiskPath(const QString &path, QHash<QString, QStrin
 
 }
 
-QString CollectionWatcher::ScanPath(const QString &filename_on_disk, const QString &path, QHash<QString, QStringList> &directory_entries) {
+bool CollectionWatcher::IsSpelledAsOnDisk(const QString &dir_path, const QString &path, QHash<QString, QSet<QString>> &directory_entries) {
+
+  const QString clean_dir_path = QDir::cleanPath(dir_path);
+  const QString clean_path = QDir::cleanPath(path);
+  if (!clean_path.startsWith(clean_dir_path + QLatin1Char('/'))) return true;
+
+  const QString path_on_disk = OnDiskFilename(clean_path, directory_entries);
+  const QString dir_path_on_disk = OnDiskFilename(clean_dir_path, directory_entries);
+  if (!path_on_disk.startsWith(dir_path_on_disk + QLatin1Char('/'))) return true;
+
+  // Only the case is compared, directories which only differ in Unicode normalization form are the same directory.
+  return path_on_disk.mid(dir_path_on_disk.length()).normalized(QString::NormalizationForm_C) == clean_path.mid(clean_dir_path.length()).normalized(QString::NormalizationForm_C);
+
+}
+
+QString CollectionWatcher::ScanPath(const QString &filename_on_disk, const QString &path, QHash<QString, QSet<QString>> &directory_entries) {
 
   // The directory being scanned can be spelled differently than on disk, for example a collection directory added with another case on a case-insensitive filesystem.
   // The media files in it are scanned with that spelling, so the media files on disk use it too.
@@ -1301,7 +1367,7 @@ QString CollectionWatcher::ScanPath(const QString &filename_on_disk, const QStri
 
 }
 
-int CollectionWatcher::CueSheetPriority(const QString &media_file, const QString &cue_filename, QHash<QString, QStringList> &directory_entries) {
+int CollectionWatcher::CueSheetPriority(const QString &media_file, const QString &cue_filename, QHash<QString, QSet<QString>> &directory_entries) {
 
   // Like CueParser::FindCueFilename(), "track.flac.cue" is preferred over "track.cue", but the CUE sheets are compared directly, so a CUE sheet with an uppercase suffix, which is found on case-sensitive filesystems, is also preferred.
   // Normalized, so a media file and its CUE sheet with names in different Unicode normalization forms are compared correctly.
@@ -1315,11 +1381,7 @@ int CollectionWatcher::CueSheetPriority(const QString &media_file, const QString
   // The other spelling is the same file when it exists, but is not another file in the directory.
   const QString cue_stem = cue_fileinfo.completeBaseName();
   const QString cue_dir = QFileInfo(cue_filename).absolutePath();
-  QHash<QString, QStringList>::const_iterator it = directory_entries.constFind(cue_dir);
-  if (it == directory_entries.constEnd()) {
-    it = directory_entries.insert(cue_dir, QDir(cue_dir).entryList(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot));
-  }
-  const QStringList &entries = it.value();
+  const QSet<QString> &entries = DirectoryEntries(cue_dir, directory_entries);
   const auto named_after = [&cue_stem, &cue_dir, &cue_fileinfo, &entries](const QString &stem) {
     const QString name = stem + QLatin1Char('.') + cue_fileinfo.suffix();
     return cue_stem.compare(stem, Qt::CaseInsensitive) == 0 && !entries.contains(name) && QFileInfo::exists(cue_dir + QLatin1Char('/') + name);
@@ -1336,7 +1398,7 @@ int CollectionWatcher::CueSheetPriority(const QString &media_file, const QString
 
 }
 
-bool CollectionWatcher::LoadCueSongs(const QString &file, const QString &cue_file, const QString &path, QHash<QString, QMap<QString, SongList>> &loaded_cue_sheets, QSet<QString> &unreadable_cue_sheets, QHash<QString, QStringList> &directory_entries, SongList &songs) const {
+bool CollectionWatcher::LoadCueSongs(const QString &file, const QString &cue_file, const QString &path, QHash<QString, QMap<QString, SongList>> &loaded_cue_sheets, QSet<QString> &unreadable_cue_sheets, QHash<QString, QSet<QString>> &directory_entries, SongList &songs) const {
 
   const QString cue_key = PathKey(cue_file);
   if (unreadable_cue_sheets.contains(cue_key)) return false;
@@ -1815,49 +1877,139 @@ void CollectionWatcher::AddWatch(const CollectionDirectory &dir, const QString &
 
   // A directory in a link to a directory above it is the same directory as one which is watched already, which would get the same watch, then removing it when the directory is removed would also remove the watch of the other directory.
   // It's still mapped, so it's removed when it's scanned.
-  if (!IsInsideLinkToParentDirectory(dir.path, path)) {
+  // The same for a directory in a link to a collection directory, it's watched from that collection directory.
+  if (!IsInsideLinkToParentDirectory(dir.path, path) && !IsInsideLinkToCollectionDirectory(dir.path, path)) {
     fs_watcher_->AddPath(path);
-    watched_paths_.insert(path);
+    // The key is only taken when the path is added, adding it again doesn't replace the watch of the file system watchers which skip watched paths.
+    if (!watched_paths_.contains(path)) {
+      watched_paths_.insert(path, Utilities::DirectoryKey(path));
+    }
   }
   subdir_mapping_[path] = dir;
 
 }
 
-void CollectionWatcher::RemoveWatch(const CollectionDirectory &dir, const CollectionSubdirectory &subdir) {
+void CollectionWatcher::RemoveWatches(const CollectionDirectory &dir, const CollectionSubdirectoryList &subdirs) {
 
-  const QStringList subdir_paths = subdir_mapping_.keys(dir);
-  for (const QString &subdir_path : subdir_paths) {
-    if (subdir_path != subdir.path) continue;
-    RemoveWatchedPath(dir, subdir_path);
-    subdir_mapping_.remove(subdir_path);
-    break;
+  // The watches are removed together, removing them one by one restarts the event stream of the file system watcher of Qt on macOS for each of them.
+  QStringList paths;
+  for (const CollectionSubdirectory &subdir : subdirs) {
+    const QHash<QString, CollectionDirectory>::iterator it = subdir_mapping_.find(subdir.path);
+    if (it == subdir_mapping_.end() || !(it.value() == dir)) continue;
+    if (TakeWatchedPath(dir, subdir.path)) {
+      paths << subdir.path;
+    }
+    subdir_mapping_.erase(it);
+  }
+
+  if (!paths.isEmpty()) {
+    fs_watcher_->RemovePaths(paths);
   }
 
 }
 
-void CollectionWatcher::RemoveWatchedPath(const CollectionDirectory &dir, const QString &path) {
+bool CollectionWatcher::TakeWatchedPath(const CollectionDirectory &dir, const QString &path) {
 
   // Only the paths which were added are removed, the file system watcher of Qt on macOS resolves the links of a path when removing it, so removing a directory in a link to a directory above it, which was not added, removed the watch of the directory it is.
-  if (!watched_paths_.remove(path)) return;
+  if (!watched_paths_.remove(path)) return false;
 
   // A watched directory which was replaced by a link to a directory above it is not removed either, for the same reason, its watch was for the directory which doesn't exist anymore.
-  if (QFile::exists(path) && IsInsideLinkToParentDirectory(dir.path, path)) return;
-
-  fs_watcher_->RemovePath(path);
+  return !QFile::exists(path) || (!IsInsideLinkToParentDirectory(dir.path, path) && !IsInsideLinkToCollectionDirectory(dir.path, path));
 
 }
 
 void CollectionWatcher::RemoveDirectory(const CollectionDirectory &dir) {
 
+  // Stopping a scan stops the scan which was running, it's still requested after the scan, so the links to the removed directory would not be found.
+  CancelStop();
+
   rescan_queue_.remove(dir.id);
   watched_dirs_.remove(dir.id);
+  collection_directory_paths_read_ = false;
 
   // Stop watching the directory's subdirectories
   const QStringList subdir_paths = subdir_mapping_.keys(dir);
+  QStringList watched_paths;
   for (const QString &subdir_path : subdir_paths) {
-    RemoveWatchedPath(dir, subdir_path);
+    if (TakeWatchedPath(dir, subdir_path)) {
+      watched_paths << subdir_path;
+    }
     subdir_mapping_.remove(subdir_path);
   }
+  if (!watched_paths.isEmpty()) {
+    fs_watcher_->RemovePaths(watched_paths);
+  }
+
+  RescanLinksToRemovedDirectory(dir);
+
+}
+
+void CollectionWatcher::RescanLinksToRemovedDirectory(const CollectionDirectory &removed_dir) {
+
+  QStringList removed_paths;
+  removed_paths << QDir::cleanPath(removed_dir.path);
+  const QString canonical_removed_path = QFileInfo(removed_paths.constFirst()).canonicalFilePath();
+  if (!canonical_removed_path.isEmpty() && !removed_paths.contains(canonical_removed_path)) removed_paths << canonical_removed_path;
+  const auto is_in_removed_directory = [&removed_paths](const QString &path) {
+    return std::any_of(removed_paths.begin(), removed_paths.end(), [&path](const QString &removed_path) {
+      return path == removed_path || path.startsWith(removed_path.endsWith(u'/') ? removed_path : removed_path + u'/');
+    });
+  };
+
+  // The directories in links to the removed directory are not known, also a directory in a link to a directory which contains the removed directory, which is not a link itself.
+  // The directories of the removed directory were removed from the mapping already.
+  // Only the directories the scan finds are listed, without sorting, and only the directories which are not watched are resolved, the others are not in a link to a collection directory.
+  bool queued = false;
+  for (QHash<QString, CollectionDirectory>::const_iterator it = subdir_mapping_.constBegin(); it != subdir_mapping_.constEnd(); ++it) {
+    if (stop_or_abort_requested()) return;
+    const QString &path = it.key();
+    if (rescan_queue_.value(it.value().id).contains(path)) continue;
+    QDirIterator dir_iterator(path, QDir::Dirs | QDir::NoDotAndDotDot);
+    while (dir_iterator.hasNext()) {
+      const QString entry_path = dir_iterator.next();
+      if (subdir_mapping_.contains(entry_path)) continue;
+      const QString canonical_path = dir_iterator.fileInfo().canonicalFilePath();
+      if (canonical_path.isEmpty() || !is_in_removed_directory(canonical_path)) continue;
+      qLog(Debug) << "Rescanning" << path << "with" << entry_path << "which links to the removed collection directory" << removed_dir.path;
+      rescan_queue_[it.value().id] << path;
+      queued = true;
+      break;
+    }
+  }
+
+  if (queued && !rescan_paused_) rescan_timer_->start();
+
+}
+
+void CollectionWatcher::RescanLinksToAddedDirectory(const CollectionDirectory &added_dir) {
+
+  // The directories in links to the added directory in the other collection directories were scanned before it was added, their songs are in both collection directories now.
+  // They're scanned again, then they're handled like removed directories, like when they're scanned after the directory was added.
+  // Only the watched directories in a watched link are checked, a link to a collection directory is not followed by the scan.
+  QStringList link_paths;
+  for (QHash<QString, CollectionDirectory>::const_iterator it = subdir_mapping_.constBegin(); it != subdir_mapping_.constEnd(); ++it) {
+    if (stop_or_abort_requested()) return;
+    if (it.value().id == added_dir.id) continue;
+    const QFileInfo fileinfo(it.key());
+    if (fileinfo.isSymLink() || fileinfo.isJunction()) link_paths << it.key();
+  }
+  if (link_paths.isEmpty()) return;
+
+  bool queued = false;
+  for (QHash<QString, CollectionDirectory>::const_iterator it = subdir_mapping_.constBegin(); it != subdir_mapping_.constEnd(); ++it) {
+    if (stop_or_abort_requested()) return;
+    const QString &path = it.key();
+    if (it.value().id == added_dir.id || rescan_queue_.value(it.value().id).contains(path)) continue;
+    const bool in_link = std::any_of(link_paths.begin(), link_paths.end(), [&path](const QString &link_path) {
+      return path == link_path || path.startsWith(link_path + u'/');
+    });
+    if (!in_link || !IsInsideLinkToCollectionDirectory(it.value().path, path)) continue;
+    qLog(Debug) << "Rescanning" << path << "which is in a link to the added collection directory" << added_dir.path;
+    rescan_queue_[it.value().id] << path;
+    queued = true;
+  }
+
+  if (queued && !rescan_paused_) rescan_timer_->start();
 
 }
 
@@ -1958,20 +2110,42 @@ void CollectionWatcher::FileSystemWatcherOverflow() {
 
 }
 
-void CollectionWatcher::RestoreWatches() {
+void CollectionWatcher::RestoreWatches(const QStringList &changed_paths) {
 
   if (!monitor_) return;
 
-  // A watched directory which was deleted and created again lost its watch, but the removal of the watch was lost too, so it's still registered, add all the watches again.
-  // The watches are not removed first, removing them would give an event for each of them, which could overflow the event queue again.
+  // A watched directory which was deleted and created again lost its watch, and when the file system watcher overflowed, the removal of the watch was lost too, so it's still registered, add the watches again.
+  // The directories in a directory which was moved away and replaced have no events, their watches are still for the directories which were moved.
+  const QSet<QString> changed_paths_set(changed_paths.constBegin(), changed_paths.constEnd());
+  const auto is_changed = [&changed_paths_set](const QString &path) {
+    if (changed_paths_set.isEmpty() || changed_paths_set.contains(path)) return true;
+    for (qsizetype i = path.lastIndexOf(u'/'); i > 0; i = path.lastIndexOf(u'/', i - 1)) {
+      if (changed_paths_set.contains(path.left(i))) return true;
+    }
+    return changed_paths_set.contains(u"/"_s);
+  };
+
+  QStringList replaced_paths;
   QStringList existing_paths;
   QStringList removed_paths;
+  QHash<QString, QByteArray> directory_keys;
   for (QHash<QString, CollectionDirectory>::const_iterator it = subdir_mapping_.constBegin(); it != subdir_mapping_.constEnd(); ++it) {
     const QString &path = it.key();
+    if (!is_changed(path)) continue;
     if (QFile::exists(path)) {
       // Like when adding the watches, a directory in a link to a directory above it is not watched.
-      if (!IsInsideLinkToParentDirectory(it.value().path, path)) {
-        existing_paths << path;
+      if (!IsInsideLinkToParentDirectory(it.value().path, path) && !IsInsideLinkToCollectionDirectory(it.value().path, path)) {
+        // Renewing all watches is slow for the file system watchers which remove and add them again, like on Windows, only the directories which were replaced are renewed.
+        // The directory which was moved away still exists, so the directory which replaced it can't have the same key, the key is only unknown without file IDs, then the directory is renewed too.
+        const QByteArray directory_key = Utilities::DirectoryKey(path);
+        directory_keys.insert(path, directory_key);
+        const QHash<QString, QByteArray>::const_iterator watched_path = watched_paths_.constFind(path);
+        if (watched_path != watched_paths_.constEnd() && (directory_key.isEmpty() || directory_key != watched_path.value())) {
+          replaced_paths << path;
+        }
+        else {
+          existing_paths << path;
+        }
       }
     }
     // Like when removing a watch, only the paths which were added are removed.
@@ -1982,29 +2156,47 @@ void CollectionWatcher::RestoreWatches() {
   if (!removed_paths.isEmpty()) {
     fs_watcher_->RemovePaths(removed_paths);
   }
+  if (!replaced_paths.isEmpty()) {
+    fs_watcher_->RenewPaths(replaced_paths);
+  }
+  // Adding the directories which are watched already does nothing, except with inotify, which watches a directory which was deleted and created again then.
   if (!existing_paths.isEmpty()) {
     fs_watcher_->AddPaths(existing_paths);
-    for (const QString &path : std::as_const(existing_paths)) {
-      watched_paths_.insert(path);
-    }
+  }
+  for (QHash<QString, QByteArray>::const_iterator it = directory_keys.constBegin(); it != directory_keys.constEnd(); ++it) {
+    watched_paths_.insert(it.key(), it.value());
   }
 
 }
 
 void CollectionWatcher::RescanPathsNow() {
 
+  // The changed paths are kept while the rescan is paused, like while files are organized or deleted, they're scanned when it's resumed, otherwise files which are still copied or moved would be scanned.
+  if (rescan_paused_) return;
+
   // Stopping a scan only stops the scan which was running, otherwise all the changed paths queued after it are thrown away without being scanned.
   CancelStop();
 
+  // The links of the collection directories are resolved again for each scan, a collection directory can be a link to a directory which was not mounted, or which was changed.
+  collection_directory_paths_read_ = false;
+
   // The scan for the overflow doesn't update when the songs were last seen, the songs which are still available are seen now, otherwise a song marked unavailable by the scans could be expired right away, because it was last seen long ago.
   // This is done before the changed paths are rescanned, they can also mark songs unavailable.
-  const bool overflow_scan = overflow_scan_pending_ && !rescan_paused_;
+  const bool overflow_scan = overflow_scan_pending_;
   if (overflow_scan) {
     // A directory which didn't exist when the file system watcher overflowed could have been created again since then, the scan only adds watches for new directories.
     RestoreWatches();
     for (const CollectionDirectory &dir : std::as_const(watched_dirs_)) {
       Q_EMIT UpdateLastSeen(dir.id, 0);
     }
+  }
+  else {
+    // A changed directory could have been deleted and created again before this rescan, it's still known, so the scan doesn't add a watch for it.
+    QStringList changed_paths;
+    for (const QStringList &paths : std::as_const(rescan_queue_)) {
+      changed_paths << paths;
+    }
+    if (!changed_paths.isEmpty()) RestoreWatches(changed_paths);
   }
 
   const QList<int> dir_ids = rescan_queue_.keys();
@@ -2041,7 +2233,6 @@ void CollectionWatcher::RescanPathsNow() {
 
   // Scan all directories to find the changes which were lost when the file system watcher overflowed.
   // Not an incremental scan, which skips directories with an unchanged modification time, so changes to files in them would be missed, the files are still only read again when they changed.
-  // The rescan timer could already be running when the rescan was paused, then the scan is done when it's resumed.
   if (overflow_scan && !stop_or_abort_requested()) {
     PerformScan(false, false);
     // When the scan was stopped, not all directories were scanned, so it's done again with the next rescan.
@@ -2145,7 +2336,12 @@ void CollectionWatcher::SetRescanPausedAsync(bool pause) {
 void CollectionWatcher::SetRescanPaused(bool pause) {
 
   rescan_paused_ = pause;
-  if (!rescan_paused_ && (!rescan_queue_.isEmpty() || overflow_scan_pending_)) RescanPathsNow();
+  if (rescan_paused_) {
+    rescan_timer_->stop();
+  }
+  else if (!rescan_queue_.isEmpty() || overflow_scan_pending_) {
+    RescanPathsNow();
+  }
 
 }
 
@@ -2178,6 +2374,7 @@ void CollectionWatcher::FullScanNow() { PerformScan(false, true); }
 void CollectionWatcher::PerformScan(const bool incremental, const bool ignore_mtimes) {
 
   CancelStop();
+  collection_directory_paths_read_ = false;
 
   for (const CollectionDirectory &dir : std::as_const(watched_dirs_)) {
 
@@ -2213,7 +2410,22 @@ void CollectionWatcher::PerformScan(const bool incremental, const bool ignore_mt
 
 }
 
-quint64 CollectionWatcher::FilesCountForPath(ScanTransaction &t, const QString &path) {
+bool CollectionWatcher::IsDirectoryUnchanged(ScanTransaction &t, const QString &path, const qint64 subdir_mtime, const qint64 path_mtime) {
+
+  if (t.ignores_mtime() || !t.is_incremental() || path_mtime == 0 || subdir_mtime != path_mtime) return false;
+
+#ifdef HAVE_SONGTRACKING
+  if (song_tracking_ && t.HasSongsWithMissingFingerprint(path)) return false;
+#endif
+#ifdef HAVE_EBUR128
+  if (song_ebur128_loudness_analysis_ && t.HasSongsWithMissingLoudnessCharacteristics(path)) return false;
+#endif
+
+  return true;
+
+}
+
+quint64 CollectionWatcher::FilesCountForPath(ScanTransaction &t, const QString &path, const qint64 subdir_mtime) {
 
   const QString root_path = watched_dirs_.value(t.dir_id()).path;
   if (path != root_path && IsInsideLinkToParentDirectory(root_path, path)) {
@@ -2224,7 +2436,7 @@ quint64 CollectionWatcher::FilesCountForPath(ScanTransaction &t, const QString &
   if (path_info.isSymLink()) {
     const QString real_path = path_info.symLinkTarget();
     const QStorageInfo storage_info(real_path);
-    if (kRejectedFileSystems.contains(storage_info.fileSystemType())) {
+    if (rejected_filesystems_.contains(storage_info.fileSystemType())) {
       return 0;
     }
     for (const CollectionDirectory &dir : std::as_const(watched_dirs_)) {
@@ -2235,9 +2447,14 @@ quint64 CollectionWatcher::FilesCountForPath(ScanTransaction &t, const QString &
   }
   else {
     const QStorageInfo storage_info(path);
-    if (kRejectedFileSystems.contains(storage_info.fileSystemType())) {
+    if (rejected_filesystems_.contains(storage_info.fileSystemType())) {
       return 0;
     }
+  }
+
+  // The incremental scan only adds this to the progress for an unchanged directory, listing it would take long for large collections, especially on network filesystems.
+  if (subdir_mtime != 0 && path_info.exists() && path_info.lastModified().isValid() && IsDirectoryUnchanged(t, path, subdir_mtime, path_info.lastModified().toSecsSinceEpoch())) {
+    return 1;
   }
 
   quint64 i = 0;
@@ -2246,8 +2463,9 @@ quint64 CollectionWatcher::FilesCountForPath(ScanTransaction &t, const QString &
 
     if (stop_or_abort_requested()) break;
 
-    const QString child_filepath = it.next();
-    const QFileInfo child_fileinfo(child_filepath);
+    // The file info from the directory listing knows whether the entry is a directory, without reading the file information of each file again.
+    const QFileInfo child_fileinfo = it.nextFileInfo();
+    const QString child_filepath = child_fileinfo.filePath();
 
     if (child_fileinfo.isDir()) {
       if (child_fileinfo.isSymLink()) {
@@ -2255,7 +2473,7 @@ quint64 CollectionWatcher::FilesCountForPath(ScanTransaction &t, const QString &
         const QString real_path = child_fileinfo.symLinkTarget();
 
         QStorageInfo storage_info(real_path);
-        if (kRejectedFileSystems.contains(storage_info.fileSystemType())) {
+        if (rejected_filesystems_.contains(storage_info.fileSystemType())) {
           continue;
         }
 
@@ -2290,7 +2508,7 @@ quint64 CollectionWatcher::FilesCountForSubdirs(ScanTransaction &t, const Collec
   quint64 i = 0;
   for (const CollectionSubdirectory &subdir : subdirs) {
     if (stop_or_abort_requested()) break;
-    const quint64 files_count = FilesCountForPath(t, subdir.path);
+    const quint64 files_count = FilesCountForPath(t, subdir.path, subdir.mtime);
     subdir_files_count[subdir.path] = files_count;
     i += files_count;
   }
@@ -2308,6 +2526,7 @@ void CollectionWatcher::RescanSongsAsync(const SongList &songs) {
 void CollectionWatcher::RescanSongs(const SongList &songs) {
 
   CancelStop();
+  collection_directory_paths_read_ = false;
 
   QStringList scanned_paths;
   for (const Song &song : songs) {

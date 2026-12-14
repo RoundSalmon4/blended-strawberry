@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <limits>
 
 #ifdef HAVE_GPOD
@@ -1898,7 +1899,8 @@ void Song::InitFromMTP(const LIBMTP_track_t *track, const QString &host) {
   set_album(QString::fromUtf8(track->album));
   d->genre_ = QString::fromUtf8(track->genre);
   d->composer_ = QString::fromUtf8(track->composer);
-  d->track_ = track->tracknumber;
+  // An unset track number was sent as the highest number before.
+  d->track_ = track->tracknumber > 0 && track->tracknumber < std::numeric_limits<uint16_t>::max() ? track->tracknumber : -1;
 
   d->url_ = QUrl(QStringLiteral("mtp://%1/%2").arg(host, QString::number(track->item_id)));
   d->basefilename_ = QString::number(track->item_id);
@@ -1908,22 +1910,45 @@ void Song::InitFromMTP(const LIBMTP_track_t *track, const QString &host) {
 
   set_length_nanosec(track->duration * kNsecPerMsec);
 
-  d->samplerate_ = static_cast<int>(track->samplerate);
+  const int samplerate = static_cast<int>(track->samplerate);
+  d->samplerate_ = samplerate > 0 ? samplerate : -1;
   d->bitdepth_ = 0;
-  d->bitrate_ = static_cast<int>(track->bitrate);
+
+  // The bitrate is in bits per second, but it was sent in kbps before.
+  // The value which is closer to the average bitrate of the file is taken, the tags and the cover are not audio, but the values differ by a factor of 1000, so it's still clear which one it is.
+  // Without the size or length, a value below 8000 is taken as kbps, the bitrates of most audio files are above 8000 bits per second.
+  const int bitrate = static_cast<int>(track->bitrate);
+  if (bitrate <= 0) {
+    d->bitrate_ = -1;
+  }
+  else if (track->filesize > 0 && track->duration > 0) {
+    // Bits per millisecond are kbps.
+    const double average_kbps = static_cast<double>(track->filesize) * 8.0 / static_cast<double>(track->duration);
+    d->bitrate_ = static_cast<double>(bitrate) < average_kbps * std::sqrt(1000.0) ? bitrate : bitrate / 1000;
+  }
+  else {
+    constexpr int kMinBitsPerSecond = 8000;
+    d->bitrate_ = bitrate < kMinBitsPerSecond ? bitrate : bitrate / 1000;
+  }
 
   d->playcount_ = track->usecount;
 
   switch (track->filetype) {
     case LIBMTP_FILETYPE_WAV:  d->filetype_ = FileType::WAV;       break;
     case LIBMTP_FILETYPE_OGG:  d->filetype_ = FileType::OggVorbis; break;
-    case LIBMTP_FILETYPE_FLAC: d->filetype_ = FileType::OggFlac;   break;
+    case LIBMTP_FILETYPE_FLAC: d->filetype_ = FileType::FLAC;      break;
     case LIBMTP_FILETYPE_MP2:
     case LIBMTP_FILETYPE_MP3:  d->filetype_ = FileType::MPEG;      break;
     case LIBMTP_FILETYPE_M4A:
     case LIBMTP_FILETYPE_MP4:
     case LIBMTP_FILETYPE_AAC:  d->filetype_ = FileType::MP4;       break;
     case LIBMTP_FILETYPE_WMA:  d->filetype_ = FileType::ASF;       break;
+    case LIBMTP_FILETYPE_ASF:
+    case LIBMTP_FILETYPE_UNDEF_AUDIO:
+      // MTP doesn't have a type for all audio files, like Opus, and ASF can also be a video, so use the filename extension.
+      d->filetype_ = FiletypeByExtension(QFileInfo(QString::fromUtf8(track->filename)).suffix());
+      d->valid_ = d->filetype_ != FileType::Unknown;
+      break;
     default:
       d->filetype_ = FileType::Unknown;
       d->valid_ = false;
@@ -1943,7 +1968,7 @@ void Song::ToMTP(LIBMTP_track_t *track) const {
   track->album = strdup(d->album_.toUtf8().constData());
   track->genre = strdup(d->genre_.toUtf8().constData());
   track->date = nullptr;
-  track->tracknumber = d->track_;
+  track->tracknumber = d->track_ > 0 && d->track_ < std::numeric_limits<uint16_t>::max() ? static_cast<uint16_t>(d->track_) : 0;
   if (d->composer_.isEmpty())
     track->composer = nullptr;
   else
@@ -1956,16 +1981,17 @@ void Song::ToMTP(LIBMTP_track_t *track) const {
 
   track->duration = length_nanosec() / kNsecPerMsec;
 
-  track->bitrate = d->bitrate_;
+  // The bitrate is in bits per second.
+  track->bitrate = static_cast<uint32_t>(std::max(d->bitrate_, 0)) * 1000;
   track->bitratetype = 0;
-  track->samplerate = d->samplerate_;
+  track->samplerate = static_cast<uint32_t>(std::max(d->samplerate_, 0));
   track->nochannels = 0;
   track->wavecodec = 0;
 
   track->usecount = d->playcount_;
 
   switch (d->filetype_) {
-    case FileType::ASF:       track->filetype = LIBMTP_FILETYPE_ASF;         break;
+    case FileType::ASF:       track->filetype = LIBMTP_FILETYPE_WMA;         break;
     case FileType::MP4:       track->filetype = LIBMTP_FILETYPE_MP4;         break;
     case FileType::MPEG:      track->filetype = LIBMTP_FILETYPE_MP3;         break;
     case FileType::FLAC:
@@ -2131,16 +2157,18 @@ bool Song::MergeFromEngineMetadata(const EngineMetadata &engine_metadata) {
     if (lyrics().isEmpty() && !engine_metadata.lyrics.isEmpty()) set_lyrics(engine_metadata.lyrics);
   }
   else {
-    const bool isradio = is_radio();
-    if ((isradio || !engine_metadata.title.isEmpty()) && title() != engine_metadata.title) {
+    // A new title on a radio stream is a new song, so an artist and album it doesn't have are cleared, otherwise they would be from the previous song.
+    // Metadata without a title, like only the bitrate or the discovered stream information, is not a new song, so nothing is cleared.
+    const bool new_radio_song = is_radio() && !engine_metadata.title.isEmpty();
+    if (!engine_metadata.title.isEmpty() && title() != engine_metadata.title) {
       set_title(engine_metadata.title);
       minor = false;
     }
-    if ((isradio || !engine_metadata.artist.isEmpty()) && artist() != engine_metadata.artist) {
+    if ((new_radio_song || !engine_metadata.artist.isEmpty()) && artist() != engine_metadata.artist) {
       set_artist(engine_metadata.artist);
       minor = false;
     }
-    if ((isradio || !engine_metadata.album.isEmpty()) && album() != engine_metadata.album) {
+    if ((new_radio_song || !engine_metadata.album.isEmpty()) && album() != engine_metadata.album) {
       set_album(engine_metadata.album);
       minor = false;
     }

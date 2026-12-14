@@ -101,7 +101,6 @@
 #include "core/iconloader.h"
 #include "core/taskmanager.h"
 #include "core/song.h"
-#include "core/stylehelper.h"
 #include "core/stylesheetloader.h"
 #include "application.h"
 #include "core/database.h"
@@ -112,6 +111,7 @@
 #include "core/appearance.h"
 #include "utilities/envutils.h"
 #include "utilities/filemanagerutils.h"
+#include "utilities/styleutils.h"
 #include "engine/enginebase.h"
 #include "dialogs/errordialog.h"
 #include "dialogs/aboutdialog.h"
@@ -139,6 +139,7 @@
 #include "collection/collectionfilter.h"
 #include "collection/collectionmodel.h"
 #include "collection/collectionview.h"
+#include "filterparser/filterparser.h"
 #include "playlist/playlist.h"
 #include "playlist/playlistbackend.h"
 #include "playlist/playlistcontainer.h"
@@ -434,7 +435,7 @@ MainWindow::MainWindow(Application *app,
   ui_->widget_playing->Init(album_cover_choice_controller_);
 
   // Initialize the search widget
-  StyleHelper::setBaseColor(palette().color(QPalette::Highlight).darker());
+  Utilities::SetStyleBaseColor(palette().color(QPalette::Highlight).darker());
 
   // Add tabs to the fancy tab widget
   ui_->tabs->AddTab(context_view_, u"context"_s, IconLoader::Load(u"strawberry"_s, true, 0, 32), tr("Context"));
@@ -736,6 +737,7 @@ MainWindow::MainWindow(Application *app,
     QObject::connect(&*app_->player()->engine(), &EngineBase::StateChanged, smtc_, &WinSystemMediaTransportControls::EngineStateChanged);
     QObject::connect(&*app_->playlist_manager(), &PlaylistManager::CurrentSongChanged, smtc_, &WinSystemMediaTransportControls::CurrentSongChanged);
     QObject::connect(&*app_->current_albumcover_loader(), &CurrentAlbumCoverLoader::AlbumCoverLoaded, smtc_, &WinSystemMediaTransportControls::AlbumCoverLoaded);
+    QObject::connect(&*app_->player(), &Player::Seeked, smtc_, &WinSystemMediaTransportControls::Seeked);
   }
 #endif
 
@@ -767,6 +769,7 @@ MainWindow::MainWindow(Application *app,
   collection_show_all_->setChecked(true);
 
   QObject::connect(collection_view_group, &QActionGroup::triggered, this, &MainWindow::ChangeCollectionFilterMode);
+  QObject::connect(collection_view_->filter_widget(), &CollectionFilterWidget::FilterModeChanged, this, &MainWindow::CollectionFilterModeChanged);
 
   QAction *collection_config_action = new QAction(IconLoader::Load(u"configure"_s), tr("Configure collection..."), this);
   QObject::connect(collection_config_action, &QAction::triggered, this, &MainWindow::OpenCollectionSettingsDialog);
@@ -1032,6 +1035,9 @@ MainWindow::MainWindow(Application *app,
       break;
     case BehaviourSettings::StartupBehaviour::Hide:
       if (systemtrayicon_->IsSystemTrayAvailable() && systemtrayicon_->isVisible()) {
+        // Used when the window is shown from the system tray, it's not shown minimized then.
+        was_maximized_ = settings.value(MainWindowSettings::kMaximized, MainWindowSettings::kDefaultMaximized).toBool();
+        if (was_maximized_) setWindowState(windowState() | Qt::WindowMaximized);
         break;
       }
       [[fallthrough]];
@@ -1069,7 +1075,8 @@ MainWindow::MainWindow(Application *app,
   addAction(action_focus_search);
   QObject::connect(action_focus_search, &QAction::triggered, this, &MainWindow::FocusSearchField);
 
-  CheckFullRescanRevisions();
+  // The notice runs its own event loop, so it's shown when the main event loop is running, otherwise quitting while it's shown would only quit that event loop, and the main event loop would be started after the shutdown.
+  QMetaObject::invokeMethod(this, &MainWindow::CheckFullRescanRevisions, Qt::QueuedConnection);
 
   CommandlineOptionsReceived(options);
 
@@ -1136,7 +1143,12 @@ MainWindow::MainWindow(Application *app,
 }
 
 MainWindow::~MainWindow() {
+
+  // Destroyed here and not in Exit(), see Exit().
+  settings_dialog_.reset();
+
   delete ui_;
+
 }
 
 void MainWindow::ReloadSettings() {
@@ -1412,9 +1424,12 @@ void MainWindow::RefreshStyleSheet() {
 
 void MainWindow::SaveSettings() {
 
-  SaveGeometry();
+  // When exiting, playback is stopped and the window is hidden while fading out, so keep what was saved before that.
+  if (exit_count_ == 0) {
+    SaveGeometry();
+    app_->player()->SavePlaybackStatus();
+  }
   app_->player()->SaveVolume();
-  app_->player()->SavePlaybackStatus();
   ui_->tabs->SaveSettings(QLatin1String(MainWindowSettings::kSettingsGroup));
   ui_->playlist->view()->SaveSettings();
   app_->scrobbler()->WriteCache();
@@ -1430,12 +1445,15 @@ void MainWindow::SaveSettings() {
 
 void MainWindow::Exit() {
 
-  ++exit_count_;
-
   SaveSettings();
 
-  // Make sure Settings dialog is destroyed first.
-  settings_dialog_.reset();
+  ++exit_count_;
+
+  // The settings dialog is only hidden, it's destroyed together with the main window, since a settings page can be waiting for a message box or a file, color or font dialog it owns.
+  // A native dialog runs neither a Qt event loop nor is it the active modal widget, so it's not possible to tell when it's safe to destroy the settings dialog here.
+  if (settings_dialog_) {
+    settings_dialog_->Exit();
+  }
 
   if (exit_count_ > 1) {
     // Asked to quit again. Never quit the event loop directly here: exec() would return with the subsystems still running in their own threads, and Application's destructor would then delete them from this thread.
@@ -1480,6 +1498,11 @@ void MainWindow::DoExit() {
   if (exit_started_) return;
   exit_started_ = true;
 
+  // The cover manager asks before it's closed while fetching covers, it's too late to cancel when the windows are closed after the shutdown.
+  if (cover_manager_) {
+    cover_manager_->Exit();
+  }
+
   QObject::connect(app_, &Application::ExitFinished, this, &MainWindow::ExitFinished);
   app_->Exit();
 
@@ -1506,7 +1529,10 @@ void MainWindow::ExitFinished() {
   // Quit the event loop directly instead, like Qt's application delegate does when the termination is accepted, so the application exits through main().
   QCoreApplication::exit();
 #else
-  QCoreApplication::quit();
+  // QCoreApplication::quit() doesn't quit when a window refuses to close, like a message box without a cancel button, then the application would keep running without the database.
+  // The windows are closed first, since some save their settings when they are closed, then the event loop is always quit.
+  QApplication::closeAllWindows();
+  QCoreApplication::exit();
 #endif
 
 }
@@ -1846,7 +1872,7 @@ void MainWindow::changeEvent(QEvent *e) {
   }
   else if (e->type() == QEvent::PaletteChange) {
     // The sidebar colors are derived from the highlight color, recalculate them when the palette changes.
-    StyleHelper::setBaseColor(palette().color(QPalette::Active, QPalette::Highlight).darker());
+    Utilities::SetStyleBaseColor(palette().color(QPalette::Active, QPalette::Highlight).darker());
     ui_->tabs->ReloadSettings();
   }
 
@@ -2592,24 +2618,28 @@ void MainWindow::SelectionSetValue() {
   const QModelIndex menu_index = PlaylistMenuIndex();
   if (!menu_index.isValid()) return;
 
-  Playlist::Column column = static_cast<Playlist::Column>(menu_index.column());
-  QVariant column_value = app_->playlist_manager()->current()->data(menu_index);
+  // The display role shows comments on one line.
+  SetSelectionColumnValue(static_cast<Playlist::Column>(menu_index.column()), menu_index.data(Qt::EditRole));
+
+}
+
+void MainWindow::SetSelectionColumnValue(const Playlist::Column column, const QVariant &value, const int edited_row) {
 
   // The edited songs are updated right away, which can remove them from the filter, so the rows are mapped before.
   Playlist *playlist = app_->playlist_manager()->current();
   const QList<QPersistentModelIndex> source_indexes = SourceIndexes(playlist, ui_->playlist->view()->selectionModel()->selectedRows());
   for (const QPersistentModelIndex &source_index : source_indexes) {
-    if (!source_index.isValid()) continue;
+    if (!source_index.isValid() || source_index.row() == edited_row) continue;
     PlaylistItemPtr item = playlist->item_at(source_index.row());
     if (!item) continue;
     const Song song = item->OriginalMetadata();
     if (!song.is_valid()) continue;
     if (song.url().isLocalFile()) {
       // Only the value is written, the other tags are read from the file, the playlist can have older tags.
-      playlist->SaveColumnValue(source_index, column, column_value);
+      playlist->SaveColumnValue(source_index, column, value);
     }
     else if (song.is_stream()) {
-      playlist->setData(source_index.sibling(source_index.row(), static_cast<int>(column)), column_value, 0);
+      playlist->setData(source_index.sibling(source_index.row(), static_cast<int>(column)), value, 0);
     }
   }
 
@@ -2726,7 +2756,7 @@ void MainWindow::ShowInCollection() {
   }
   QString search;
   if (!songs.isEmpty()) {
-    search = "artist:"_L1 + songs.first().artist() + " album:"_L1 + songs.first().album();
+    search = "artist:"_L1 + FilterParser::QuoteValue(songs.first().artist()) + " album:"_L1 + FilterParser::QuoteValue(songs.first().album());
   }
   collection_view_->filter_widget()->ShowInCollection(search);
 
@@ -2760,10 +2790,10 @@ void MainWindow::PlaylistClearCurrent() {
 
 }
 
-void MainWindow::PlaylistEditFinished(const int playlist_id, const QModelIndex &idx) {
+void MainWindow::PlaylistEditFinished(const int playlist_id, const QModelIndex &idx, const QVariant &value) {
 
   if (app_->playlist_manager()->current() && playlist_id == app_->playlist_manager()->current()->id() && playlist_menu_index_ == idx) {
-    SelectionSetValue();
+    SetSelectionColumnValue(static_cast<Playlist::Column>(idx.column()), value, idx.row());
   }
 
 }
@@ -2774,9 +2804,7 @@ void MainWindow::CommandlineOptionsReceived(const QByteArray &string_options) {
   options.Load(string_options);
 
   if (options.is_empty()) {
-    raise();
-    show();
-    activateWindow();
+    Raise();
     return;
   }
 
@@ -3259,6 +3287,22 @@ void MainWindow::ChangeCollectionFilterMode(QAction *action) {
 
 }
 
+void MainWindow::CollectionFilterModeChanged(const CollectionFilterOptions::FilterMode filter_mode) {
+
+  switch (filter_mode) {
+    case CollectionFilterOptions::FilterMode::All:
+      collection_show_all_->setChecked(true);
+      break;
+    case CollectionFilterOptions::FilterMode::Duplicates:
+      collection_show_duplicates_->setChecked(true);
+      break;
+    case CollectionFilterOptions::FilterMode::Untagged:
+      collection_show_untagged_->setChecked(true);
+      break;
+  }
+
+}
+
 void MainWindow::ShowCoverManager() {
 
   cover_manager_->show();
@@ -3364,6 +3408,8 @@ void MainWindow::CheckShowErrorDialog() {
 
 void MainWindow::CheckFullRescanRevisions() {
 
+  if (exit_count_ > 0) return;
+
   const int from = app_->database()->startup_schema_version();
   const int to = app_->database()->current_schema_version();
 
@@ -3390,7 +3436,8 @@ void MainWindow::CheckFullRescanRevisions() {
     message += "</ul>"_L1 + tr("Would you like to run a full rescan right now?");
     QMessageBox messagebox(QMessageBox::Question, tr("Collection rescan notice"), message, QMessageBox::Yes | QMessageBox::No, this);
     messagebox.setTextFormat(Qt::RichText);
-    if (messagebox.exec() == QMessageBox::Yes) {
+    // Strawberry can be quitting when the notice is answered.
+    if (messagebox.exec() == QMessageBox::Yes && exit_count_ == 0) {
       app_->collection()->FullScan();
     }
   }
@@ -3415,7 +3462,13 @@ void MainWindow::PlaylistCurrentChanged(const QModelIndex &proxy_current) {
 
 void MainWindow::Raise() {
 
+  // A minimized window is already visible, and activating it doesn't restore it on Windows.
+  if (isMinimized()) {
+    setWindowState(windowState() & ~Qt::WindowMinimized);
+  }
+
   show();
+  raise();
   activateWindow();
 
 }

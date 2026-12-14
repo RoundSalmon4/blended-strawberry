@@ -80,7 +80,13 @@ bool CollectionFilter::filterAcceptsRow(const int source_row, const QModelIndex 
 
   if (!item->metadata.is_valid() || !AcceptsSong(item->metadata, duplicate_song_ids_)) return false;
 
-  return filter_string_.isEmpty() || (filter_tree_ && filter_tree_->accept(item->metadata));
+  return FilterStringAccepts(item->metadata);
+
+}
+
+bool CollectionFilter::FilterStringAccepts(const Song &song) const {
+
+  return filter_string_.isEmpty() || (filter_tree_ && filter_tree_->accept(song));
 
 }
 
@@ -342,7 +348,7 @@ void CollectionFilter::GetChildSongs(CollectionItem *item, QSet<int> &song_ids, 
   switch (item->type) {
     case CollectionItem::Type::Container:{
       QList<CollectionItem*> children = item->children;
-      std::sort(children.begin(), children.end(), std::bind(&CollectionModel::CompareItems, collection_model, std::placeholders::_1, std::placeholders::_2));
+      std::stable_sort(children.begin(), children.end(), std::bind(&CollectionModel::CompareItems, collection_model, std::placeholders::_1, std::placeholders::_2));
       for (CollectionItem *child : children) {
         GetChildSongs(child, song_ids, urls, songs);
       }

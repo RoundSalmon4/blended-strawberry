@@ -27,6 +27,7 @@
 #include <QtGlobal>
 #include <QObject>
 #include <QHash>
+#include <QByteArrayList>
 #include <QMap>
 #include <QMultiMap>
 #include <QSet>
@@ -50,6 +51,8 @@ class CueParser;
 
 class CollectionWatcher : public QObject {
   Q_OBJECT
+
+  friend class CollectionWatcherTestAccess;
 
  public:
   explicit CollectionWatcher(const Song::Source source,
@@ -149,7 +152,7 @@ class CollectionWatcher : public QObject {
     CollectionSubdirectoryList deleted_subdirs;
 
     // The entries of the directories, for resolving paths to the names on disk, shared by the whole scan so each directory is only listed once.
-    QHash<QString, QStringList> directory_entries_;
+    QHash<QString, QSet<QString>> directory_entries_;
 
    private:
     ScanTransaction &operator=(const ScanTransaction &transaction) { Q_UNUSED(transaction); return *this; }
@@ -222,9 +225,9 @@ class CollectionWatcher : public QObject {
   // Returns the modification time of the cover file, art_automatic_mtimes has the times which were already read while scanning the directory, since the songs of a directory usually have the same cover.
   static qint64 ArtAutomaticMtime(const QUrl &art_automatic, QHash<QString, qint64> &art_automatic_mtimes);
   void AddWatch(const CollectionDirectory &dir, const QString &path);
-  void RemoveWatch(const CollectionDirectory &dir, const CollectionSubdirectory &subdir);
-  void RemoveWatchedPath(const CollectionDirectory &dir, const QString &path);
-  void RestoreWatches();
+  void RemoveWatches(const CollectionDirectory &dir, const CollectionSubdirectoryList &subdirs);
+  bool TakeWatchedPath(const CollectionDirectory &dir, const QString &path);
+  void RestoreWatches(const QStringList &changed_paths = QStringList());
   static quint64 GetMtimeForPath(const QString &path);
   static QString ReadSyncedLyricsFromLrc(const QString &lrc_file);
   static void SetLyricsFromStorage(Song &song, const Song &matching_song, const QString &lrc_file);
@@ -233,26 +236,32 @@ class CollectionWatcher : public QObject {
   // Returns the CUE sheets of a directory by the media files they have songs for, without loading the songs.
   // A CUE sheet can have songs for several media files, and it's not necessarily named after them.
   // CUE sheets which can't be read are added to unreadable_cue_sheets, the songs from them are kept until they can be read.
-  QHash<QString, QString> FindCueSheets(const QStringList &cue_files, const QString &path, QSet<QString> &unreadable_cue_sheets, QHash<QString, QStringList> &directory_entries) const;
+  QHash<QString, QString> FindCueSheets(const QStringList &cue_files, const QString &path, QSet<QString> &unreadable_cue_sheets, QHash<QString, QSet<QString>> &directory_entries) const;
   // Loads the songs of the CUE sheet for the media file, the songs of each CUE sheet are only loaded once in a scan, and only when a media file needs them.
   // Returns false when the CUE sheet can't be read.
-  bool LoadCueSongs(const QString &file, const QString &cue_file, const QString &path, QHash<QString, QMap<QString, SongList>> &loaded_cue_sheets, QSet<QString> &unreadable_cue_sheets, QHash<QString, QStringList> &directory_entries, SongList &songs) const;
+  bool LoadCueSongs(const QString &file, const QString &cue_file, const QString &path, QHash<QString, QMap<QString, SongList>> &loaded_cue_sheets, QSet<QString> &unreadable_cue_sheets, QHash<QString, QSet<QString>> &directory_entries, SongList &songs) const;
   // Returns true when the link is to the directory it's in, or a directory above it, which contains the link again, so it would be scanned again and again.
   // The directories above the link are compared with links resolved, also when the link is reached through other links.
   static bool IsLinkToParentDirectory(const QFileInfo &fileinfo);
+  bool IsInsideLinkToCollectionDirectory(const QString &root_path, const QString &path) const;
+  const QStringList &CollectionDirectoryPaths() const;
+  void RescanLinksToRemovedDirectory(const CollectionDirectory &removed_dir);
+  void RescanLinksToAddedDirectory(const CollectionDirectory &added_dir);
   // Returns the key for the media files and CUE sheets in the maps, files which only differ in Unicode normalization form are different files.
   static QString PathKey(const QString &filename);
   // Returns the filename with the names of the file and its directories on disk, when it exists with another case or Unicode normalization form, otherwise the filename.
   // The entries of the directories are cached in directory_entries.
-  static QString OnDiskFilename(const QString &filename, QHash<QString, QStringList> &directory_entries);
+  static const QSet<QString> &DirectoryEntries(const QString &path, QHash<QString, QSet<QString>> &directory_entries);
+  static QString OnDiskFilename(const QString &filename, QHash<QString, QSet<QString>> &directory_entries);
   // Returns the path with every component resolved to the name on disk, for OnDiskFilename().
-  static QString OnDiskPath(const QString &path, QHash<QString, QStringList> &directory_entries);
+  static QString OnDiskPath(const QString &path, QHash<QString, QSet<QString>> &directory_entries);
+  static bool IsSpelledAsOnDisk(const QString &dir_path, const QString &path, QHash<QString, QSet<QString>> &directory_entries);
   // Returns the filename on disk with the spelling of the directory being scanned, when it's in that directory.
-  static QString ScanPath(const QString &filename_on_disk, const QString &path, QHash<QString, QStringList> &directory_entries);
+  static QString ScanPath(const QString &filename_on_disk, const QString &path, QHash<QString, QSet<QString>> &directory_entries);
   // Returns the priority of the CUE sheet for the media file, lower is preferred.
   // A CUE sheet named after the media file with its extension, then in another case on case-insensitive filesystems, then the same without the extension, then other CUE sheets.
   // The entries of the directories are cached in directory_entries.
-  static int CueSheetPriority(const QString &media_file, const QString &cue_filename, QHash<QString, QStringList> &directory_entries);
+  static int CueSheetPriority(const QString &media_file, const QString &cue_filename, QHash<QString, QSet<QString>> &directory_entries);
 
   // Updates the sections of a cue associated and altered (according to mtime) media file during a scan.
   void UpdateCueAssociatedSongs(const QString &fingerprint, const SongList &cue_songs, const QUrl &art_automatic, const SongList &old_cue_songs, QHash<QString, qint64> &art_automatic_mtimes, ScanTransaction &t) const;
@@ -270,7 +279,8 @@ class CollectionWatcher : public QObject {
 
   void PerformEBUR128Analysis(Song &song) const;
 
-  quint64 FilesCountForPath(ScanTransaction &t, const QString &path);
+  quint64 FilesCountForPath(ScanTransaction &t, const QString &path, const qint64 subdir_mtime = 0);
+  bool IsDirectoryUnchanged(ScanTransaction &t, const QString &path, const qint64 subdir_mtime, const qint64 path_mtime);
   quint64 FilesCountForSubdirs(ScanTransaction &t, const CollectionSubdirectoryList &subdirs, QMap<QString, quint64> &subdir_files_count);
 
   QString FindCueFilename(const QString &filename);
@@ -288,11 +298,17 @@ class CollectionWatcher : public QObject {
   QThread *original_thread_;
   QHash<QString, CollectionDirectory> subdir_mapping_;
   // The paths which were added to the file system watcher, a mapped directory in a link to a directory above it is not watched.
-  QSet<QString> watched_paths_;
+  // With the key of the directory from Utilities::DirectoryKey() when it was added, the watch follows the directory when it's moved away, so the directory at the path was replaced when its key differs.
+  QHash<QString, QByteArray> watched_paths_;
 
   // A list of words use to try to identify the (likely) best album cover art found in an directory to use as cover artwork.
   // e.g. using ["front", "cover"] would identify front.jpg and exclude back.jpg.
   QStringList best_art_filters_;
+
+  QByteArrayList rejected_filesystems_;
+
+  mutable QStringList collection_directory_paths_;
+  mutable bool collection_directory_paths_read_;
 
   bool scan_on_startup_;
   bool monitor_;
