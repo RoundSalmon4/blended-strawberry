@@ -211,6 +211,7 @@ Playlist::Playlist(const SharedPtr<TaskManager> task_manager,
       is_sorted_(false),
       sort_column_(Column::Title),
       sort_order_(Qt::AscendingOrder),
+      sort_state_changed_(false),
       closed_(false),
       save_generation_(0) {
 
@@ -615,12 +616,12 @@ void Playlist::ReloadItem(const QPersistentModelIndex &idx, PlaylistItemPtr item
 
   const Song original_song = item->OriginalMetadata();
   if (!original_song.url().isLocalFile()) {
-    ReloadItemComplete(idx, item, Song(), current_save_generation, fallback_metadata);
+    ReloadItemComplete(idx, item, Song(), current_save_generation, fallback_metadata, saved);
     return;
   }
 
   TaggerReadFileReplyPtr reply = tagger_client_->ReadFileAsync(original_song.url().toLocalFile(), original_song);
-  QObject::connect(&*reply, &TaggerReadFileReply::Finished, this, [this, idx, item, current_save_generation, fallback_metadata](const QString &filename, const Song &song, const TaggerResult &result) {
+  QObject::connect(&*reply, &TaggerReadFileReply::Finished, this, [this, idx, item, current_save_generation, fallback_metadata, saved](const QString &filename, const Song &song, const TaggerResult &result) {
     Song new_metadata;
     if (result.success()) {
       new_metadata = song;
@@ -628,12 +629,12 @@ void Playlist::ReloadItem(const QPersistentModelIndex &idx, PlaylistItemPtr item
     else {
       qLog(Error) << "Could not reload file" << filename << result.error_string();
     }
-    ReloadItemComplete(idx, item, new_metadata, current_save_generation, fallback_metadata);
+    ReloadItemComplete(idx, item, new_metadata, current_save_generation, fallback_metadata, saved);
   }, Qt::QueuedConnection);
 
 }
 
-void Playlist::ReloadItemComplete(const QPersistentModelIndex &idx, PlaylistItemPtr item, const Song &new_metadata, const quint64 save_generation, const Song &fallback_metadata) {
+void Playlist::ReloadItemComplete(const QPersistentModelIndex &idx, PlaylistItemPtr item, const Song &new_metadata, const quint64 save_generation, const Song &fallback_metadata, const bool saved) {
 
   if (!idx.isValid()) {
     return;
@@ -644,15 +645,20 @@ void Playlist::ReloadItemComplete(const QPersistentModelIndex &idx, PlaylistItem
     return;
   }
 
+  bool changed = false;
   if (new_metadata.is_valid()) {
-    UpdateItemMetadata(idx.row(), item, new_metadata, false);
+    changed = UpdateItemMetadata(idx.row(), item, new_metadata, false);
   }
   else if (fallback_metadata.is_valid()) {
     // The reload itself failed to read the file (e.g. a transient I/O error): fall back to the best metadata we still have rather than leaving whatever optimistic value was showing beforehand, which in the write-failure path this fallback comes from is known to have never been written to disk.
-    UpdateItemMetadata(idx.row(), item, fallback_metadata, false);
+    changed = UpdateItemMetadata(idx.row(), item, fallback_metadata, false);
   }
 
-  ScheduleSaveItem(item);
+  // After an edit the item is saved also when the file has the edited value, which was only shown until now, not saved.
+  // A reload which didn't change anything, like a reload of a missing file, isn't saved, saving every item of a large playlist one by one is slow.
+  if (changed || saved) {
+    ScheduleSaveItem(item);
+  }
 
 }
 
@@ -1916,24 +1922,22 @@ QString Playlist::abbreviated_column_name(const Column column) {
 
 void Playlist::sort(const int sort_column_number, const Qt::SortOrder sort_order) {
 
+  // When the view is set to the playlist, the header sorts it by the sort indicator of the playlist shown before, which is not the sort state of this playlist.
+  if (ignore_sorting_) return;
+
   // Remember the state before this operation, so the undo command can restore it (and the header's sort indicator along with it) on undo/redo.
   const bool old_is_sorted = is_sorted_;
   const Column old_column = sort_column_;
   const Qt::SortOrder old_order = sort_order_;
 
-  is_sorted_ = sort_column_number >= 0;
-
   // sort_column_number is -1 when the header's sort indicator is cleared (e.g. when resetting columns to their defaults): just stop treating the playlist as sorted, without reordering it.
-  if (!is_sorted_) {
-    if (ignore_sorting_ || !old_is_sorted) return;
-    undo_stack_->push(new PlaylistUndoCommandSortItems(this, old_is_sorted, old_column, old_order, is_sorted_, sort_column_, sort_order_, items_));
+  if (sort_column_number < 0) {
+    if (!old_is_sorted) return;
+    undo_stack_->push(new PlaylistUndoCommandSortItems(this, old_is_sorted, old_column, old_order, false, sort_column_, sort_order_, items_));
     return;
   }
 
-  sort_column_ = static_cast<Column>(sort_column_number);
-  sort_order_ = sort_order;
-
-  if (ignore_sorting_) return;
+  const Column sort_column = static_cast<Column>(sort_column_number);
 
   PlaylistItemPtrList new_items = items_;
   PlaylistItemPtrList::iterator begin = new_items.begin();
@@ -1941,17 +1945,35 @@ void Playlist::sort(const int sort_column_number, const Qt::SortOrder sort_order
     begin += current_item_index_.row() + 1;
   }
 
-  if (sort_column_ == Column::Album) {
+  if (sort_column == Column::Album) {
     // When sorting by album, also take into account discs and tracks.
-    std::stable_sort(begin, new_items.end(), std::bind(&Playlist::CompareItems, Column::Track, sort_order_, std::placeholders::_1, std::placeholders::_2));
-    std::stable_sort(begin, new_items.end(), std::bind(&Playlist::CompareItems, Column::Disc, sort_order_, std::placeholders::_1, std::placeholders::_2));
-    std::stable_sort(begin, new_items.end(), std::bind(&Playlist::CompareItems, Column::Album, sort_order_, std::placeholders::_1, std::placeholders::_2));
+    std::stable_sort(begin, new_items.end(), std::bind(&Playlist::CompareItems, Column::Track, sort_order, std::placeholders::_1, std::placeholders::_2));
+    std::stable_sort(begin, new_items.end(), std::bind(&Playlist::CompareItems, Column::Disc, sort_order, std::placeholders::_1, std::placeholders::_2));
+    std::stable_sort(begin, new_items.end(), std::bind(&Playlist::CompareItems, Column::Album, sort_order, std::placeholders::_1, std::placeholders::_2));
   }
   else {
-    std::stable_sort(begin, new_items.end(), std::bind(&Playlist::CompareItems, sort_column_, sort_order_, std::placeholders::_1, std::placeholders::_2));
+    std::stable_sort(begin, new_items.end(), std::bind(&Playlist::CompareItems, sort_column, sort_order, std::placeholders::_1, std::placeholders::_2));
   }
 
-  undo_stack_->push(new PlaylistUndoCommandSortItems(this, old_is_sorted, old_column, old_order, is_sorted_, sort_column_, sort_order_, new_items));
+  undo_stack_->push(new PlaylistUndoCommandSortItems(this, old_is_sorted, old_column, old_order, true, sort_column, sort_order, new_items));
+
+}
+
+void Playlist::SetSortState(const bool is_sorted, const Column sort_column, const Qt::SortOrder sort_order) {
+
+  const bool changed = is_sorted != is_sorted_ || (is_sorted && (sort_column != sort_column_ || sort_order != sort_order_));
+
+  is_sorted_ = is_sorted;
+  sort_column_ = sort_column;
+  sort_order_ = sort_order;
+  sort_state_changed_ = true;
+
+  Q_EMIT SortStateChanged(is_sorted_, sort_column_, sort_order_);
+
+  // The sort state of each playlist is saved, so the playlist is sorted the same way, and the header shows it, when it's restored.
+  if (changed && playlist_backend_) {
+    playlist_backend_->SavePlaylistSortAsync(id_, is_sorted_ ? static_cast<int>(sort_column_) : -1, sort_order_);
+  }
 
 }
 
@@ -2166,14 +2188,39 @@ void Playlist::ItemsLoaded() {
     return;
   }
 
+  const PlaylistBackend::Playlist playlist = playlist_backend_->GetPlaylist(id_);
+
+  // The saved sort state is restored, unless the playlist was sorted while it was restoring.
+  if (!sort_state_changed_) {
+    is_sorted_ = playlist.sort_column >= 0 && playlist.sort_column < ColumnCount;
+    if (is_sorted_) {
+      sort_column_ = static_cast<Column>(playlist.sort_column);
+      sort_order_ = playlist.sort_order;
+    }
+    Q_EMIT SortStateChanged(is_sorted_, sort_column_, sort_order_);
+  }
+
   // Backend returns empty elements for collection items which it couldn't match (because they got deleted); we don't need those
+  // The source of the item is checked, the song of such an item is empty, also its source.
+  // The row of the last played item is moved up by the removed items before it, and it's not kept when the last played item itself was removed.
+  int last_played_row = playlist.last_played >= 0 && playlist.last_played < items.count() ? playlist.last_played : -1;
+  bool items_removed = false;
+  int row = 0;
   QMutableListIterator<PlaylistItemPtr> it(items);
   while (it.hasNext()) {
     PlaylistItemPtr item = it.next();
 
-    if (item->IsLocalCollectionItem() && item->EffectiveMetadata().url().isEmpty()) {
+    if (item->source() == Song::Source::Collection && item->EffectiveMetadata().url().isEmpty()) {
       it.remove();
+      items_removed = true;
+      if (row < last_played_row) {
+        --last_played_row;
+      }
+      else if (row == playlist.last_played) {
+        last_played_row = -1;
+      }
     }
+    ++row;
   }
 
   // Restoring the playlist should not be undoable, and inserting at the top makes the rows stored in any existing undo commands invalid.
@@ -2183,15 +2230,16 @@ void Playlist::ItemsLoaded() {
   undo_stack_->clear();
   restoring_ = false;
 
+  last_played_item_index_ = last_played_row == -1 ? QModelIndex() : index(last_played_row);
+
+  // The removed items are removed from the saved playlist too, otherwise they're removed again every time the playlist is restored.
+  if (items_removed) {
+    ForceScheduleSave();
+  }
   // Changes made while restoring were not saved, save them with the restored items.
-  if (save_all_ || save_last_played_ || !save_item_uuids_.isEmpty()) {
+  else if (save_all_ || save_last_played_ || !save_item_uuids_.isEmpty()) {
     timer_save_->start();
   }
-
-  const PlaylistBackend::Playlist playlist = playlist_backend_->GetPlaylist(id_);
-
-  // The newly loaded list of items might be shorter than it was before so look out for a bad last_played index
-  last_played_item_index_ = playlist.last_played == -1 || playlist.last_played >= rowCount() ? QModelIndex() : index(playlist.last_played);
 
   if (playlist.dynamic_type == PlaylistGenerator::Type::Query) {
     PlaylistGeneratorPtr gen = PlaylistGenerator::Create(playlist.dynamic_type);

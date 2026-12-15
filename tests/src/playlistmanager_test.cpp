@@ -26,6 +26,8 @@
 #include <QEvent>
 #include <QEventLoop>
 #include <QFile>
+#include <QHeaderView>
+#include <QIODevice>
 #include <QList>
 #include <QMimeData>
 #include <QModelIndex>
@@ -46,6 +48,7 @@
 #include "core/song.h"
 #include "core/taskmanager.h"
 #include "core/urlhandlers.h"
+#include "constants/playlistsettings.h"
 #include "collection/collectionbackend.h"
 #include "collection/collectionmanager.h"
 #include "covermanager/albumcoverloader.h"
@@ -822,6 +825,74 @@ TEST_F(PlaylistManagerTest, QueueChangedIsOnlySentForOpenPlaylists) {
   spy.clear();
   Q_EMIT playlist->QueueChanged();
   EXPECT_EQ(0, spy.count());
+
+}
+
+// Saving a playlist to a file while it's restoring, like when it's saved right after starting, writes the restored items, not only the items added while restoring.
+TEST_F(PlaylistManagerTest, SaveRestoringPlaylistWritesRestoredItems) {
+
+  WaitForOpenPlaylistsRestored();
+  const int id = playlist_manager_->current_id();
+  Playlist *playlist = playlist_manager_->current();
+  playlist->InsertItems(PlaylistItemPtrList() << MakeStreamItem(u"Restored1"_s) << MakeStreamItem(u"Restored2"_s));
+  playlist->SavePending();
+  ASSERT_EQ(2, WaitForSavedItems(id).count());
+
+  RestartPlaylistManager();
+  playlist = playlist_manager_->playlist(id);
+  ASSERT_NE(nullptr, playlist);
+  ASSERT_TRUE(playlist->is_restoring());
+
+  const QString filename = temp_dir_.filePath(u"saved.m3u"_s);
+  playlist_manager_->Save(id, u"Saved"_s, filename, PlaylistSettings::PathType::Absolute);
+  WaitForRestoreFinished(playlist);
+
+  QFile file(filename);
+  ASSERT_TRUE(file.open(QIODevice::ReadOnly));
+  const QString data = QString::fromUtf8(file.readAll());
+  EXPECT_TRUE(data.contains("http://example.com/Restored1"_L1)) << data.toStdString();
+  EXPECT_TRUE(data.contains("http://example.com/Restored2"_L1)) << data.toStdString();
+
+}
+
+// Shows the playlist in the view like PlaylistContainer::SetViewModel() does when the current playlist changes.
+void ShowPlaylist(PlaylistView *view, Playlist *playlist) {
+  playlist->IgnoreSorting(true);
+  view->setModel(playlist->filter());
+  view->SetPlaylist(playlist);
+  playlist->IgnoreSorting(false);
+}
+
+// Switching playlists keeps the sort state of each playlist, the playlist shown doesn't get the sort state of the playlist shown before from the header, which would sort it when items are added with auto sort.
+TEST_F(PlaylistManagerTest, SwitchingPlaylistsKeepsTheirSortState) {
+
+  WaitForOpenPlaylistsRestored();
+  PlaylistView *view = playlist_container_.view();
+
+  Playlist *first_playlist = playlist_manager_->current();
+  first_playlist->InsertItems(PlaylistItemPtrList() << MakeStreamItem(u"B"_s) << MakeStreamItem(u"A"_s));
+  ShowPlaylist(view, first_playlist);
+  first_playlist->sort(static_cast<int>(Playlist::Column::Title), Qt::AscendingOrder);
+  ASSERT_TRUE(first_playlist->is_sorted());
+
+  playlist_manager_->New(u"Second"_s);
+  Playlist *second_playlist = playlist_manager_->current();
+  WaitForRestoreFinished(second_playlist);
+  second_playlist->InsertItems(PlaylistItemPtrList() << MakeStreamItem(u"Z"_s) << MakeStreamItem(u"Y"_s));
+  ShowPlaylist(view, second_playlist);
+  EXPECT_FALSE(second_playlist->is_sorted());
+  EXPECT_EQ(-1, view->header()->sortIndicatorSection());
+
+  // The items added with auto sort are added at the end, the playlist is not sorted.
+  second_playlist->set_auto_sort(true);
+  second_playlist->InsertItems(PlaylistItemPtrList() << MakeStreamItem(u"X"_s));
+  EXPECT_EQ(u"Z"_s, second_playlist->item_at(0)->EffectiveMetadata().title());
+  EXPECT_EQ(u"X"_s, second_playlist->item_at(2)->EffectiveMetadata().title());
+
+  ShowPlaylist(view, first_playlist);
+  EXPECT_TRUE(first_playlist->is_sorted());
+  EXPECT_EQ(Playlist::Column::Title, first_playlist->sort_column());
+  EXPECT_EQ(static_cast<int>(Playlist::Column::Title), view->header()->sortIndicatorSection());
 
 }
 

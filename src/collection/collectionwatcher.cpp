@@ -159,7 +159,8 @@ CollectionWatcher::CollectionWatcher(const Song::Source source,
   rescan_timer_->setInterval(2s);
   rescan_timer_->setSingleShot(true);
 
-  periodic_scan_timer_->setInterval(86400 * kMsecPerSec);
+  // Every hour it's checked whether a day has passed since the last scan, which sets the time when it's finished, so with an interval of a day the check after it would be too early and the scan would only run every other day.
+  periodic_scan_timer_->setInterval(1h);
   periodic_scan_timer_->setSingleShot(false);
 
   ReloadSettings();
@@ -270,7 +271,8 @@ void CollectionWatcher::ReloadSettings() {
 
   best_art_filters_.clear();
   for (const QString &filter : filters) {
-    QString str = filter.trimmed();
+    // In NFC like the file names they are compared with, so a pattern matches a file name in another Unicode normalization form, from macOS or a SMB share.
+    const QString str = filter.trimmed().normalized(QString::NormalizationForm_C);
     if (!str.isEmpty()) best_art_filters_ << str;
   }
 
@@ -611,7 +613,9 @@ void CollectionWatcher::AddDirectory(const CollectionDirectory &dir, const Colle
     transaction.SetKnownSubdirs(subdirs);
     transaction.AddToProgressMax(files_count);
     ScanSubdirectory(dir, dir.path, CollectionSubdirectory(), files_count, transaction);
-    last_scan_time_ = QDateTime::currentSecsSinceEpoch();
+    if (!stop_or_abort_requested()) {
+      last_scan_time_ = QDateTime::currentSecsSinceEpoch();
+    }
     RescanLinksToAddedDirectory(dir);
   }
   else {
@@ -2251,46 +2255,47 @@ void CollectionWatcher::RescanPathsNow() {
 QString CollectionWatcher::PickBestArt(const QStringList &art_automatic_list) {
 
   // This is used when there is more than one image in a directory.
-  // Pick the biggest image that matches the most important filter
+  // Pick the biggest image that matches the most important filter.
+  // Images which can't be read are skipped, when none of the images matching a filter can be read, the next filter is used, and when none of the filters match a readable image, the biggest of all the images.
 
-  QStringList filtered;
+  // The size of each image which was read, 0 when it can't be read, so an image is only read once.
+  QHash<QString, qint64> image_sizes;
+
+  const auto biggest_image = [this, &image_sizes](const QStringList &paths) {
+    qint64 biggest_size = 0;
+    QString biggest_path;
+    for (const QString &path : paths) {
+      if (stop_or_abort_requested()) break;
+      QHash<QString, qint64>::const_iterator it = image_sizes.constFind(path);
+      if (it == image_sizes.cend()) {
+        const QImage image(path);
+        it = image_sizes.insert(path, image.isNull() ? 0 : static_cast<qint64>(image.width()) * image.height());
+      }
+      if (it.value() > biggest_size) {
+        biggest_size = it.value();
+        biggest_path = path;
+      }
+    }
+    return biggest_path;
+  };
 
   for (const QString &filter_text : std::as_const(best_art_filters_)) {
+    QStringList filtered;
     // The images in the images list are represented by a full path, so we need to isolate just the filename
     for (const QString &art_automatic : art_automatic_list) {
-      QFileInfo fileinfo(art_automatic);
-      QString filename(fileinfo.fileName());
-      if (filename.contains(filter_text, Qt::CaseInsensitive))
+      const QString filename = QFileInfo(art_automatic).fileName().normalized(QString::NormalizationForm_C);
+      if (filename.contains(filter_text, Qt::CaseInsensitive)) {
         filtered << art_automatic;
+      }
     }
-
-    // We assume the filters are give in the order best to worst, so if we've got a result, we go with it.
-    // Otherwise we might start capturing more generic rules
-    if (!filtered.isEmpty()) break;
-  }
-
-  if (filtered.isEmpty()) {
-    // The filter was too restrictive, just use the original list
-    filtered = art_automatic_list;
-  }
-
-  int biggest_size = 0;
-  QString biggest_path;
-
-  for (const QString &path : std::as_const(filtered)) {
-    if (stop_or_abort_requested()) break;
-
-    QImage image(path);
-    if (image.isNull()) continue;
-
-    int size = image.width() * image.height();
-    if (size > biggest_size) {
-      biggest_size = size;
-      biggest_path = path;
+    // We assume the filters are given in the order best to worst, so if we've got a result, we go with it.
+    if (!filtered.isEmpty()) {
+      const QString best_path = biggest_image(filtered);
+      if (!best_path.isEmpty() || stop_or_abort_requested()) return best_path;
     }
   }
 
-  return biggest_path;
+  return biggest_image(art_automatic_list);
 
 }
 
@@ -2359,8 +2364,8 @@ void CollectionWatcher::FullScanAsync() {
 
 void CollectionWatcher::IncrementalScanCheck() {
 
-  qint64 duration = QDateTime::currentSecsSinceEpoch() - last_scan_time_;
-  if (duration >= 86400) {
+  const qint64 duration = QDateTime::currentSecsSinceEpoch() - last_scan_time_;
+  if (duration >= kSecsPerDay) {
     qLog(Debug) << "Performing periodic incremental scan.";
     IncrementalScanNow();
   }
@@ -2404,7 +2409,10 @@ void CollectionWatcher::PerformScan(const bool incremental, const bool ignore_mt
 
   }
 
-  last_scan_time_ = QDateTime::currentSecsSinceEpoch();
+  // A stopped scan didn't scan all directories, so the periodic scan isn't postponed.
+  if (!stop_or_abort_requested()) {
+    last_scan_time_ = QDateTime::currentSecsSinceEpoch();
+  }
 
   Q_EMIT CompilationsNeedUpdating();
 

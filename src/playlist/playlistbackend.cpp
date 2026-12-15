@@ -131,7 +131,7 @@ PlaylistBackend::PlaylistList PlaylistBackend::GetPlaylists(const GetPlaylistsFl
   }
 
   SqlQuery q(db);
-  q.prepare(u"SELECT ROWID, name, last_played, special_type, ui_path, is_favorite, dynamic_playlist_type, dynamic_playlist_data, dynamic_playlist_backend FROM playlists "_s + condition + u" ORDER BY ui_order"_s);
+  q.prepare(u"SELECT ROWID, name, last_played, special_type, ui_path, is_favorite, dynamic_playlist_type, dynamic_playlist_data, dynamic_playlist_backend, sort_column, sort_order FROM playlists "_s + condition + u" ORDER BY ui_order"_s);
   if (!q.Exec()) {
     database_->ReportErrors(q);
     return ret;
@@ -148,6 +148,8 @@ PlaylistBackend::PlaylistList PlaylistBackend::GetPlaylists(const GetPlaylistsFl
     p.dynamic_type = static_cast<PlaylistGenerator::Type>(q.value(6).toInt());
     p.dynamic_data = q.value(7).toByteArray();
     p.dynamic_backend = q.value(8).toString();
+    p.sort_column = q.value(9).toInt();
+    p.sort_order = q.value(10).toInt() == static_cast<int>(Qt::DescendingOrder) ? Qt::DescendingOrder : Qt::AscendingOrder;
     ret << p;
   }
 
@@ -161,7 +163,7 @@ PlaylistBackend::Playlist PlaylistBackend::GetPlaylist(const int id) {
   QSqlDatabase db(database_->Connect());
 
   SqlQuery q(db);
-  q.prepare(u"SELECT ROWID, name, last_played, special_type, ui_path, is_favorite, dynamic_playlist_type, dynamic_playlist_data, dynamic_playlist_backend FROM playlists WHERE ROWID=:id"_s);
+  q.prepare(u"SELECT ROWID, name, last_played, special_type, ui_path, is_favorite, dynamic_playlist_type, dynamic_playlist_data, dynamic_playlist_backend, sort_column, sort_order FROM playlists WHERE ROWID=:id"_s);
 
   q.BindValue(u":id"_s, id);
   if (!q.Exec()) {
@@ -181,6 +183,8 @@ PlaylistBackend::Playlist PlaylistBackend::GetPlaylist(const int id) {
   p.dynamic_type = static_cast<PlaylistGenerator::Type>(q.value(6).toInt());
   p.dynamic_data = q.value(7).toByteArray();
   p.dynamic_backend = q.value(8).toString();
+  p.sort_column = q.value(9).toInt();
+  p.sort_order = q.value(10).toInt() == static_cast<int>(Qt::DescendingOrder) ? Qt::DescendingOrder : Qt::AscendingOrder;
 
   return p;
 
@@ -188,9 +192,11 @@ PlaylistBackend::Playlist PlaylistBackend::GetPlaylist(const int id) {
 
 QString PlaylistBackend::PlaylistItemsQuery() {
 
+  // The row order of a playlist is its ROWID order, without ORDER BY the items would be returned in the order of the index on the playlist and the UUID.
   return QStringLiteral("SELECT %1, %2, p.type, p.uuid FROM playlist_items AS p "
                         "LEFT JOIN songs ON p.type = songs.source AND p.collection_id = songs.ROWID "
-                        "WHERE p.playlist = :playlist"
+                        "WHERE p.playlist = :playlist "
+                        "ORDER BY p.ROWID"
                         ).arg(Song::JoinSpec(u"songs"_s),
                               Song::JoinSpec(u"p"_s));
 
@@ -418,17 +424,17 @@ void PlaylistBackend::SavePlaylist(const int playlist_id, const PlaylistItemSave
     }
   }
 
-  // Save the new ones
+  // Save the new ones, the query is prepared once for all items.
+  SqlQuery insert_query(db);
+  insert_query.prepare(u"INSERT INTO playlist_items (playlist, type, uuid, collection_id, "_s + Song::kColumnSpec + u") VALUES (:playlist, :type, :uuid, :collection_id, "_s + Song::kBindSpec + u")"_s);
   for (const PlaylistItemSaveData &item : items) {
-    SqlQuery q(db);
-    q.prepare(u"INSERT INTO playlist_items (playlist, type, uuid, collection_id, "_s + Song::kColumnSpec + u") VALUES (:playlist, :type, :uuid, :collection_id, "_s + Song::kBindSpec + u")"_s);
-    q.BindValue(u":playlist"_s, playlist_id);
-    q.BindValue(u":type"_s, static_cast<int>(item.source));
-    q.BindValue(u":uuid"_s, item.uuid.toString(QUuid::WithoutBraces));
-    q.BindValue(u":collection_id"_s, item.collection_id);
-    item.song.BindToQuery(&q);
-    if (!q.Exec()) {
-      database_->ReportErrors(q);
+    insert_query.BindValue(u":playlist"_s, playlist_id);
+    insert_query.BindValue(u":type"_s, static_cast<int>(item.source));
+    insert_query.BindValue(u":uuid"_s, item.uuid.toString(QUuid::WithoutBraces));
+    insert_query.BindValue(u":collection_id"_s, item.collection_id);
+    item.song.BindToQuery(&insert_query);
+    if (!insert_query.Exec()) {
+      database_->ReportErrors(insert_query);
       return;
     }
   }
@@ -475,16 +481,17 @@ void PlaylistBackend::SavePlaylistItems(const int playlist_id, const PlaylistIte
   ScopedTransaction transaction(&db);
 
   // The row order of a playlist is its ROWID order, which an update leaves alone, unlike the delete and re-insert SavePlaylist() does.
+  // The query is prepared once for all items.
+  SqlQuery update_query(db);
+  update_query.prepare(u"UPDATE playlist_items SET type=:type, collection_id=:collection_id, "_s + Song::kUpdateSpec + u" WHERE playlist=:playlist AND uuid=:uuid"_s);
   for (const PlaylistItemSaveData &item : items) {
-    SqlQuery q(db);
-    q.prepare(u"UPDATE playlist_items SET type=:type, collection_id=:collection_id, "_s + Song::kUpdateSpec + u" WHERE playlist=:playlist AND uuid=:uuid"_s);
-    q.BindValue(u":playlist"_s, playlist_id);
-    q.BindValue(u":type"_s, static_cast<int>(item.source));
-    q.BindValue(u":uuid"_s, item.uuid.toString(QUuid::WithoutBraces));
-    q.BindValue(u":collection_id"_s, item.collection_id);
-    item.song.BindToQuery(&q);
-    if (!q.Exec()) {
-      database_->ReportErrors(q);
+    update_query.BindValue(u":playlist"_s, playlist_id);
+    update_query.BindValue(u":type"_s, static_cast<int>(item.source));
+    update_query.BindValue(u":uuid"_s, item.uuid.toString(QUuid::WithoutBraces));
+    update_query.BindValue(u":collection_id"_s, item.collection_id);
+    item.song.BindToQuery(&update_query);
+    if (!update_query.Exec()) {
+      database_->ReportErrors(update_query);
       return;
     }
   }
@@ -509,6 +516,29 @@ void PlaylistBackend::SavePlaylistLastPlayed(const int playlist_id, const int la
   SqlQuery q(db);
   q.prepare(u"UPDATE playlists SET last_played=:last_played WHERE ROWID=:playlist"_s);
   q.BindValue(u":last_played"_s, last_played);
+  q.BindValue(u":playlist"_s, playlist_id);
+
+  if (!q.Exec()) {
+    database_->ReportErrors(q);
+  }
+
+}
+
+void PlaylistBackend::SavePlaylistSortAsync(const int playlist_id, const int sort_column, const Qt::SortOrder sort_order) {
+
+  QMetaObject::invokeMethod(this, [this, playlist_id, sort_column, sort_order]() { SavePlaylistSort(playlist_id, sort_column, sort_order); }, Qt::QueuedConnection);
+
+}
+
+void PlaylistBackend::SavePlaylistSort(const int playlist_id, const int sort_column, const Qt::SortOrder sort_order) {
+
+  QMutexLocker l(database_->Mutex());
+  QSqlDatabase db(database_->Connect());
+
+  SqlQuery q(db);
+  q.prepare(u"UPDATE playlists SET sort_column=:sort_column, sort_order=:sort_order WHERE ROWID=:playlist"_s);
+  q.BindValue(u":sort_column"_s, sort_column);
+  q.BindValue(u":sort_order"_s, static_cast<int>(sort_order));
   q.BindValue(u":playlist"_s, playlist_id);
 
   if (!q.Exec()) {

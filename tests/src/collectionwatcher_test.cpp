@@ -38,6 +38,8 @@
 #include <QFile>
 #include <QIODevice>
 #include <QMap>
+#include <QList>
+#include <QPair>
 #include <QSignalSpy>
 #include <QHash>
 #include <QImage>
@@ -50,6 +52,7 @@
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QThread>
+#include <QTimer>
 #include <QSqlDatabase>
 #include <QSqlQuery>
 
@@ -64,6 +67,7 @@
 #include "collection/collectionwatcher.h"
 #include "core/filesystemwatcherinterface.h"
 #include "constants/collectionsettings.h"
+#include "constants/timeconstants.h"
 #include "core/settings.h"
 
 using namespace Qt::Literals::StringLiterals;
@@ -84,6 +88,10 @@ class CollectionWatcherTestAccess {
   static void FullScan(CollectionWatcher &watcher) { watcher.FullScanNow(); }
   // The case-insensitive filesystem of the tests is a tmpfs, which is not scanned otherwise.
   static void ScanAllFileSystems(CollectionWatcher &watcher) { watcher.rejected_filesystems_.clear(); }
+  static void IncrementalScanCheck(CollectionWatcher &watcher) { watcher.IncrementalScanCheck(); }
+  static qint64 LastScanTime(const CollectionWatcher &watcher) { return watcher.last_scan_time_; }
+  static void SetLastScanTime(CollectionWatcher &watcher, const qint64 last_scan_time) { watcher.last_scan_time_ = last_scan_time; }
+  static qint64 PeriodicScanInterval(const CollectionWatcher &watcher) { return watcher.periodic_scan_timer_->interval(); }
 };
 
 namespace {
@@ -3108,6 +3116,141 @@ TEST_F(CollectionWatcherTest, FileSystemWatcherOverflowScanUpdatesLastSeenAndExp
   EXPECT_EQ(temp_dir.filePath(u"01.mp3"_s), songs.first().url().toLocalFile());
   EXPECT_FALSE(songs.first().unavailable());
   EXPECT_GE(songs.first().lastseen(), scan_time);
+
+}
+
+// The periodic scan runs less than an hour after a day has passed since the last scan, not only at the next check a day later.
+TEST_F(CollectionWatcherTest, PeriodicScanRunsADayAfterTheLastScan) {
+
+  // Not in the temporary directory, which is often a tmpfs, which the collection watcher ignores.
+  QTemporaryDir temp_dir(QDir::current().filePath(u"collectionwatcher_test-XXXXXX"_s));
+  ASSERT_TRUE(temp_dir.isValid());
+  ASSERT_TRUE(QFile::copy(u":/audio/strawberry.mp3"_s, temp_dir.filePath(u"01.mp3"_s)));
+
+  CollectionWatcher watcher(Song::Source::Collection, task_manager_, tagger_client_, backend_);
+  CollectionDirectory dir;
+  dir.id = 1;
+  dir.path = temp_dir.path();
+  watcher.AddDirectory(dir, CollectionSubdirectoryList());
+  QSignalSpy spy_scan_started(&watcher, &CollectionWatcher::ScanStarted);
+
+  // The last scan finished a minute after a check of the timer, the checks after it are simulated by moving the time of the last scan back.
+  const qint64 interval_secs = CollectionWatcherTestAccess::PeriodicScanInterval(watcher) / kMsecPerSec;
+  ASSERT_GT(interval_secs, 60);
+  qint64 secs_since_last_scan = 0;
+  for (qint64 check = 1; check <= 2 * kSecsPerDay / interval_secs && spy_scan_started.isEmpty(); ++check) {
+    secs_since_last_scan = (check * interval_secs) - 60;
+    CollectionWatcherTestAccess::SetLastScanTime(watcher, QDateTime::currentSecsSinceEpoch() - secs_since_last_scan);
+    CollectionWatcherTestAccess::IncrementalScanCheck(watcher);
+  }
+  ASSERT_EQ(1, spy_scan_started.count());
+  EXPECT_GE(secs_since_last_scan, kSecsPerDay);
+  EXPECT_LT(secs_since_last_scan, kSecsPerDay + 3600);
+
+}
+
+// A stopped scan didn't scan all directories, so it doesn't postpone the periodic scan.
+TEST_F(CollectionWatcherTest, StoppedScanDoesNotPostponePeriodicScan) {
+
+  // Not in the temporary directory, which is often a tmpfs, which the collection watcher ignores.
+  QTemporaryDir temp_dir(QDir::current().filePath(u"collectionwatcher_test-XXXXXX"_s));
+  ASSERT_TRUE(temp_dir.isValid());
+  ASSERT_TRUE(QFile::copy(u":/audio/strawberry.mp3"_s, temp_dir.filePath(u"01.mp3"_s)));
+
+  CollectionWatcher watcher(Song::Source::Collection, task_manager_, tagger_client_, backend_);
+  CollectionDirectory dir;
+  dir.id = 1;
+  dir.path = temp_dir.path();
+  watcher.AddDirectory(dir, CollectionSubdirectoryList());
+
+  const qint64 last_scan_time = QDateTime::currentSecsSinceEpoch() - kSecsPerDay - 60;
+  CollectionWatcherTestAccess::SetLastScanTime(watcher, last_scan_time);
+
+  // The scan is stopped when it starts, like with the stop button of the task.
+  const QMetaObject::Connection connection = QObject::connect(&watcher, &CollectionWatcher::ScanStarted, &watcher, [&watcher]() { watcher.Stop(); }, Qt::DirectConnection);
+  CollectionWatcherTestAccess::FullScan(watcher);
+  QObject::disconnect(connection);
+  EXPECT_EQ(last_scan_time, CollectionWatcherTestAccess::LastScanTime(watcher));
+
+  // So the next check of the timer scans.
+  QSignalSpy spy_scan_started(&watcher, &CollectionWatcher::ScanStarted);
+  const qint64 scan_time = QDateTime::currentSecsSinceEpoch();
+  CollectionWatcherTestAccess::IncrementalScanCheck(watcher);
+  EXPECT_EQ(1, spy_scan_started.count());
+  EXPECT_GE(CollectionWatcherTestAccess::LastScanTime(watcher), scan_time);
+
+}
+
+// An unreadable image matching the best cover art pattern isn't used, the readable image matching the next pattern is used, not the biggest image.
+TEST_F(CollectionWatcherTest, UnreadableArtMatchingBestPatternUsesNextPattern) {
+
+  // Not in the temporary directory, which is often a tmpfs, which the collection watcher ignores.
+  QTemporaryDir temp_dir(QDir::current().filePath(u"collectionwatcher_test-XXXXXX"_s));
+  ASSERT_TRUE(temp_dir.isValid());
+  ASSERT_TRUE(QFile::copy(u":/audio/strawberry.mp3"_s, temp_dir.filePath(u"01.mp3"_s)));
+  // The default patterns are "front" and "cover".
+  WriteFile(temp_dir.filePath(u"front.jpg"_s), QByteArray());
+  if (HasFatalFailure()) return;
+  QImage cover(16, 16, QImage::Format_RGB32);
+  cover.fill(Qt::red);
+  ASSERT_TRUE(cover.save(temp_dir.filePath(u"cover.png"_s), "PNG"));
+  QImage folder(32, 32, QImage::Format_RGB32);
+  folder.fill(Qt::blue);
+  ASSERT_TRUE(folder.save(temp_dir.filePath(u"folder.png"_s), "PNG"));
+
+  const SongList songs = ScanDirectory(temp_dir.path());
+  ASSERT_EQ(1, songs.count());
+  EXPECT_EQ(QUrl::fromLocalFile(temp_dir.filePath(u"cover.png"_s)), songs.first().art_automatic());
+
+}
+
+// When no image matching a cover art pattern can be read, the biggest readable image is used.
+TEST_F(CollectionWatcherTest, UnreadableArtMatchingPatternUsesOtherImage) {
+
+  // Not in the temporary directory, which is often a tmpfs, which the collection watcher ignores.
+  QTemporaryDir temp_dir(QDir::current().filePath(u"collectionwatcher_test-XXXXXX"_s));
+  ASSERT_TRUE(temp_dir.isValid());
+  ASSERT_TRUE(QFile::copy(u":/audio/strawberry.mp3"_s, temp_dir.filePath(u"01.mp3"_s)));
+  WriteFile(temp_dir.filePath(u"cover.jpg"_s), "Not an image");
+  if (HasFatalFailure()) return;
+  QImage folder(16, 16, QImage::Format_RGB32);
+  folder.fill(Qt::blue);
+  ASSERT_TRUE(folder.save(temp_dir.filePath(u"folder.png"_s), "PNG"));
+
+  const SongList songs = ScanDirectory(temp_dir.path());
+  ASSERT_EQ(1, songs.count());
+  EXPECT_EQ(QUrl::fromLocalFile(temp_dir.filePath(u"folder.png"_s)), songs.first().art_automatic());
+
+}
+
+// A cover art pattern matches an image whose file name is in another Unicode normalization form, like file names from macOS or a SMB share.
+TEST_F(CollectionWatcherTest, ArtPatternMatchesFileNameInOtherNormalizationForm) {
+
+  const QString composed = u"car\u00e1tula"_s;
+  const QString decomposed = u"cara\u0301tula"_s;
+
+  // The pattern in NFC and the file name in NFD, and the other way around.
+  const QList<QPair<QString, QString>> patterns_and_filenames = QList<QPair<QString, QString>>() << qMakePair(composed, decomposed) << qMakePair(decomposed, composed);
+  for (const QPair<QString, QString> &pattern_and_filename : patterns_and_filenames) {
+    const ScopedCollectionSetting cover_art_patterns(CollectionSettings::kCoverArtPatterns, QStringList() << pattern_and_filename.first);
+
+    // Not in the temporary directory, which is often a tmpfs, which the collection watcher ignores.
+    QTemporaryDir temp_dir(QDir::current().filePath(u"collectionwatcher_test-XXXXXX"_s));
+    ASSERT_TRUE(temp_dir.isValid());
+    ASSERT_TRUE(QFile::copy(u":/audio/strawberry.mp3"_s, temp_dir.filePath(u"01.mp3"_s)));
+    const QString cover_filename = temp_dir.filePath(pattern_and_filename.second + u".png"_s);
+    QImage cover(16, 16, QImage::Format_RGB32);
+    cover.fill(Qt::red);
+    ASSERT_TRUE(cover.save(cover_filename, "PNG"));
+    // A bigger image, which is used when the pattern doesn't match.
+    QImage folder(32, 32, QImage::Format_RGB32);
+    folder.fill(Qt::blue);
+    ASSERT_TRUE(folder.save(temp_dir.filePath(u"folder.png"_s), "PNG"));
+
+    const SongList songs = ScanDirectory(temp_dir.path());
+    ASSERT_EQ(1, songs.count());
+    EXPECT_EQ(QUrl::fromLocalFile(cover_filename), songs.first().art_automatic()) << pattern_and_filename.first.toStdString();
+  }
 
 }
 
