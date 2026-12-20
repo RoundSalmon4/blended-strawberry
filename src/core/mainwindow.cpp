@@ -1240,6 +1240,7 @@ void MainWindow::ReloadAllSettings() {
   app_->player()->ReloadSettings();
   collection_view_->ReloadSettings();
   ui_->playlist->view()->ReloadSettings();
+  app_->playlist_manager()->ReloadSettings();
   app_->playlist_manager()->playlist_container()->ReloadSettings();
   app_->playlist_manager()->sequence()->ReloadSettings();
   app_->current_albumcover_loader()->ReloadSettingsAsync();
@@ -2045,6 +2046,7 @@ void MainWindow::AddToPlaylist(QMimeData *q_mimedata) {
 
   if (!q_mimedata) return;
 
+  bool new_playlist = false;
   if (MimeData *mimedata = qobject_cast<MimeData*>(q_mimedata)) {
     // Should we replace the flags with the user's preference?
     if (mimedata->override_user_settings_) {
@@ -2059,11 +2061,21 @@ void MainWindow::AddToPlaylist(QMimeData *q_mimedata) {
     }
 
     // Should we create a new playlist for the songs?
-    if (mimedata->open_in_new_playlist_) {
-      app_->playlist_manager()->New(mimedata->get_name_for_new_playlist());
+    if (mimedata->open_in_new_playlist_ && !app_->playlist_manager()->New(mimedata->get_name_for_new_playlist())) {
+      // Don't add to the current playlist instead.
+      delete q_mimedata;
+      return;
     }
+    new_playlist = mimedata->open_in_new_playlist_;
   }
-  app_->playlist_manager()->current()->dropMimeData(q_mimedata, Qt::CopyAction, -1, 0, QModelIndex());
+
+  Playlist *playlist = app_->playlist_manager()->current();
+  if (new_playlist) {
+    playlist->DropMimeDataInNewPlaylist(q_mimedata, Qt::CopyAction);
+  }
+  else {
+    playlist->dropMimeData(q_mimedata, Qt::CopyAction, -1, 0, QModelIndex());
+  }
   delete q_mimedata;
 
 }
@@ -2111,6 +2123,16 @@ void MainWindow::PlaylistMenuHidden() {
   playlist_queue_->setVisible(true);
   playlist_queue_play_next_->setVisible(true);
   playlist_skip_->setVisible(true);
+
+  // The shortcuts of hidden or disabled actions don't work, and the selection can change after the menu was shown.
+  ui_->action_edit_track->setEnabled(true);
+  ui_->action_edit_track->setVisible(true);
+#ifdef HAVE_TAGFETCHER
+  ui_->action_auto_complete_tags->setEnabled(true);
+  ui_->action_auto_complete_tags->setVisible(true);
+#endif
+  ui_->action_add_files_to_transcoder->setEnabled(true);
+  ui_->action_add_files_to_transcoder->setVisible(true);
 
 }
 
@@ -2618,16 +2640,17 @@ void MainWindow::SelectionSetValue() {
   const QModelIndex menu_index = PlaylistMenuIndex();
   if (!menu_index.isValid()) return;
 
-  // The display role shows comments on one line.
-  SetSelectionColumnValue(static_cast<Playlist::Column>(menu_index.column()), menu_index.data(Qt::EditRole));
-
-}
-
-void MainWindow::SetSelectionColumnValue(const Playlist::Column column, const QVariant &value, const int edited_row) {
-
   // The edited songs are updated right away, which can remove them from the filter, so the rows are mapped before.
   Playlist *playlist = app_->playlist_manager()->current();
   const QList<QPersistentModelIndex> source_indexes = SourceIndexes(playlist, ui_->playlist->view()->selectionModel()->selectedRows());
+
+  // The display role shows comments on one line.
+  SetColumnValue(playlist, source_indexes, static_cast<Playlist::Column>(menu_index.column()), menu_index.data(Qt::EditRole));
+
+}
+
+void MainWindow::SetColumnValue(Playlist *playlist, const QList<QPersistentModelIndex> &source_indexes, const Playlist::Column column, const QVariant &value, const int edited_row) {
+
   for (const QPersistentModelIndex &source_index : source_indexes) {
     if (!source_index.isValid() || source_index.row() == edited_row) continue;
     PlaylistItemPtr item = playlist->item_at(source_index.row());
@@ -2792,9 +2815,14 @@ void MainWindow::PlaylistClearCurrent() {
 
 void MainWindow::PlaylistEditFinished(const int playlist_id, const QModelIndex &idx, const QVariant &value) {
 
-  if (app_->playlist_manager()->current() && playlist_id == app_->playlist_manager()->current()->id() && playlist_menu_index_ == idx) {
-    SetSelectionColumnValue(static_cast<Playlist::Column>(idx.column()), value, idx.row());
-  }
+  Playlist *playlist = app_->playlist_manager()->current();
+  if (!playlist || playlist_id != playlist->id() || playlist_menu_index_ != idx) return;
+
+  // The selection can already have changed because of the edit, so use the rows which were selected before it.
+  SetColumnValue(playlist, ui_->playlist->view()->edited_selection(), static_cast<Playlist::Column>(idx.column()), value, idx.row());
+
+  // The current row can have changed because of the edit, see PlaylistCurrentChanged().
+  if (playlist_menu_index_ != playlist->filter()->mapToSource(ui_->playlist->view()->currentIndex())) playlist_menu_index_ = QPersistentModelIndex();
 
 }
 
@@ -3452,6 +3480,9 @@ void MainWindow::PlaylistViewSelectionModelChanged() {
 
 void MainWindow::PlaylistCurrentChanged(const QModelIndex &proxy_current) {
 
+  // An edit can remove the edited row from the filter, the index is still needed when the editing finished, see PlaylistEditFinished().
+  if (ui_->playlist->view()->is_committing_edit()) return;
+
   const QModelIndex source_current = app_->playlist_manager()->current()->filter()->mapToSource(proxy_current);
 
   // If the user moves the current index using the keyboard and then presses
@@ -3829,14 +3860,13 @@ void MainWindow::PlaylistDelete() {
       ui_->playlist->view()->RemoveSelected();
     }
 
-    // The view can only remove the rows it shows, the hidden rows are removed from the playlist, from the last row, so the other rows don't move.
+    // The view can only remove the rows it shows, the hidden rows are removed from the playlist.
     QList<int> hidden_source_rows;
     for (const QPersistentModelIndex &source_idx : std::as_const(hidden_source_indexes)) {
       if (source_idx.isValid()) hidden_source_rows << source_idx.row();
     }
-    std::sort(hidden_source_rows.begin(), hidden_source_rows.end(), std::greater<int>());
-    for (const int source_row : std::as_const(hidden_source_rows)) {
-      playlist->removeRows(source_row, 1, QModelIndex());
+    if (!hidden_source_rows.isEmpty()) {
+      playlist->removeRows(hidden_source_rows);
     }
 
     if (removed_count > 0) playlist->EndRemoveItemsUndoStep();
@@ -3981,7 +4011,9 @@ void MainWindow::ProcessMetadataQueue() {
             if (fetched_song.year() > 0) updated_song.set_year(fetched_song.year());
             if (fetched_song.length_nanosec() > 0) updated_song.set_length_nanosec(fetched_song.length_nanosec());
             if (fetched_song.art_automatic().isValid()) updated_song.set_art_automatic(fetched_song.art_automatic());
-            playlist->UpdateItemMetadata(metadata_queue_entry.persistent_index.row(), playlist_item, updated_song, false);
+            if (playlist->UpdateItemMetadata(metadata_queue_entry.persistent_index.row(), playlist_item, updated_song, false)) {
+              playlist->ScheduleSaveItem(playlist_item);
+            }
           }
         }
         request->deleteLater();
@@ -4032,7 +4064,9 @@ void MainWindow::ProcessMetadataQueue() {
             if (fetched_song.year() > 0) updated_song.set_year(fetched_song.year());
             if (fetched_song.length_nanosec() > 0) updated_song.set_length_nanosec(fetched_song.length_nanosec());
             if (fetched_song.art_automatic().isValid()) updated_song.set_art_automatic(fetched_song.art_automatic());
-            playlist->UpdateItemMetadata(metadata_queue_entry.persistent_index.row(), playlist_item, updated_song, false);
+            if (playlist->UpdateItemMetadata(metadata_queue_entry.persistent_index.row(), playlist_item, updated_song, false)) {
+              playlist->ScheduleSaveItem(playlist_item);
+            }
           }
         }
         request->deleteLater();

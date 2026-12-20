@@ -26,7 +26,6 @@
 #include <QtGlobal>
 #include <QObject>
 #include <QDialog>
-#include <QtConcurrentRun>
 #include <QFuture>
 #include <QFutureWatcher>
 #include <QDir>
@@ -54,6 +53,7 @@
 #include "playlist.h"
 #include "playlistbackend.h"
 #include "playlistcontainer.h"
+#include "playlistfilter.h"
 #include "playlistmanager.h"
 #include "playlistitem.h"
 #include "playlistview.h"
@@ -84,6 +84,7 @@ PlaylistManager::PlaylistManager(const SharedPtr<TaskManager> task_manager,
       playlist_container_(nullptr),
       current_(-1),
       active_(-1),
+      auto_sort_(false),
       save_sequence_(0) {
 
   setObjectName(QLatin1String(QObject::metaObject()->className()));
@@ -113,13 +114,18 @@ void PlaylistManager::Init(PlaylistSequence *sequence, PlaylistContainer *playli
 
   QObject::connect(parser_, &PlaylistParser::Error, this, &PlaylistManager::Error);
 
+  ReloadSettings();
+
   const PlaylistBackend::PlaylistList playlists = playlist_backend_->GetAllOpenPlaylists();
   for (const PlaylistBackend::Playlist &p : playlists) {
     AddPlaylist(p.id, p.name, p.special_type, p.ui_path, p.favorite);
   }
 
   // If no playlist exists then make a new one
-  if (playlists_.isEmpty()) New(tr("Playlist"));
+  if (playlists_.isEmpty() && !New(tr("Playlist"))) {
+    // There always has to be a current and an active playlist.
+    qFatal("Couldn't create playlist");
+  }
 
   // A restore can be cancelled and a playlist can be deleted while it's restoring, both have to count as loaded, since playback and the command-line options wait for all the playlists.
   for (const Data &data : std::as_const(playlists_)) {
@@ -151,6 +157,8 @@ void PlaylistManager::SavePendingPlaylistsAsync() {
 
   for (const Data &data : std::as_const(playlists_)) {
     Playlist *playlist = data.p;
+    // This can start restoring the playlist again when that failed before.
+    if (!playlist->is_restoring()) playlist->SavePending();
     if (playlist->is_restoring()) {
       playlists_restoring_ << playlist;
       QObject::connect(playlist, &Playlist::RestoreDone, this, [this, playlist]() {
@@ -159,14 +167,13 @@ void PlaylistManager::SavePendingPlaylistsAsync() {
       }, Qt::SingleShotConnection);
       QObject::connect(playlist, &QObject::destroyed, this, [this, playlist]() { PendingPlaylistSaved(playlist); }, Qt::SingleShotConnection);
     }
-    else {
-      playlist->SavePending();
-    }
   }
 
   // The closed favorite playlists which are restoring save their pending changes when they are restored.
   for (const ClosedPlaylist &closed_playlist : std::as_const(closed_playlists_)) {
     Playlist *playlist = closed_playlist.playlist;
+    // It can have changed after it was closed, like when songs which were still loading finished loading.
+    if (!playlist->is_restoring()) playlist->SavePending();
     if (playlist->is_restoring()) {
       playlists_restoring_ << playlist;
       // It's usually saved by SaveClosedPlaylist(), saving it here too saves it when it's opened again before it's restored.
@@ -175,10 +182,6 @@ void PlaylistManager::SavePendingPlaylistsAsync() {
         PendingPlaylistSaved(playlist);
       }, Qt::SingleShotConnection);
       QObject::connect(playlist, &QObject::destroyed, this, [this, playlist]() { PendingPlaylistSaved(playlist); }, Qt::SingleShotConnection);
-    }
-    else {
-      // It can have changed after it was closed, like when songs which were still loading finished loading.
-      playlist->SavePending();
     }
   }
 
@@ -218,6 +221,25 @@ QItemSelection PlaylistManager::selection(const int id) const {
   return it->selection;
 }
 
+QModelIndex PlaylistManager::view_index(const int id) const {
+  QMap<int, Data>::const_iterator it = playlists_.find(id);
+  if (it == playlists_.constEnd()) return QModelIndex();
+  return it->view_index;
+}
+
+void PlaylistManager::ReloadSettings() {
+
+  Settings s;
+  s.beginGroup(PlaylistSettings::kSettingsGroup);
+  auto_sort_ = s.value(PlaylistSettings::kAutoSort, PlaylistSettings::kDefaultAutoSort).toBool();
+  s.endGroup();
+
+  for (const Data &data : std::as_const(playlists_)) {
+    data.p->set_auto_sort(auto_sort_);
+  }
+
+}
+
 Playlist *PlaylistManager::AddPlaylist(const int id, const QString &name, const QString &special_type, const QString &ui_path, const bool favorite) {
 
   Playlist *ret = new Playlist(task_manager_, url_handlers_, playlist_backend_, collection_backend_, tagger_client_, id, special_type, favorite);
@@ -232,8 +254,11 @@ Playlist *PlaylistManager::AddPlaylist(const int id, const QString &name, const 
 
 void PlaylistManager::RegisterPlaylist(Playlist *playlist, const int id, const QString &name, const bool favorite) {
 
+  playlist->set_auto_sort(auto_sort_);
+
   QObject::connect(playlist, &Playlist::CurrentSongChanged, this, &PlaylistManager::CurrentSongChanged);
   QObject::connect(playlist, &Playlist::CurrentSongMetadataChanged, this, &PlaylistManager::CurrentSongMetadataChanged);
+  QObject::connect(playlist, &Playlist::CurrentItemReplaced, this, &PlaylistManager::CurrentItemReplaced);
   QObject::connect(playlist, &Playlist::PlaylistChanged, this, &PlaylistManager::OneOfPlaylistsChanged);
   QObject::connect(playlist, &Playlist::QueueChanged, this, &PlaylistManager::OneOfPlaylistsQueueChanged);
   QObject::connect(playlist, &Playlist::PlaylistChanged, this, &PlaylistManager::UpdateSummaryText);
@@ -248,6 +273,7 @@ void PlaylistManager::RegisterPlaylist(Playlist *playlist, const int id, const Q
   QObject::connect(&*current_albumcover_loader_, &CurrentAlbumCoverLoader::AlbumCoverLoaded, playlist, &Playlist::AlbumCoverLoaded);
 
   playlists_[id] = Data(playlist, name);
+  opened_playlist_ids_ << id;
 
   Q_EMIT PlaylistAdded(id, name, favorite);
 
@@ -260,13 +286,16 @@ void PlaylistManager::RegisterPlaylist(Playlist *playlist, const int id, const Q
 
 }
 
-void PlaylistManager::New(const QString &name, const SongList &songs, const QString &special_type) {
+bool PlaylistManager::New(const QString &name, const SongList &songs, const QString &special_type) {
 
-  if (name.isNull()) return;
+  if (name.isNull()) return false;
 
-  int id = playlist_backend_->CreatePlaylist(name, special_type);
+  const int id = playlist_backend_->CreatePlaylist(name, special_type);
 
-  if (id == -1) qFatal("Couldn't create playlist");
+  if (id == -1) {
+    Q_EMIT Error(tr("Couldn't create playlist"));
+    return false;
+  }
 
   Playlist *playlist = AddPlaylist(id, name, special_type, QString(), false);
   playlist->InsertSongsOrCollectionItems(songs);
@@ -277,6 +306,8 @@ void PlaylistManager::New(const QString &name, const SongList &songs, const QStr
   if (name == tr("Playlist")) {
     Rename(id, QStringLiteral("%1 %2").arg(name, QString::number(id)));
   }
+
+  return true;
 
 }
 
@@ -293,32 +324,35 @@ void PlaylistManager::Load(const QString &filename) {
 
   Playlist *playlist = AddPlaylist(id, fileinfo.completeBaseName(), QString(), QString(), false);
 
-  playlist->InsertUrls(QList<QUrl>() << QUrl::fromLocalFile(filename));
+  playlist->InsertUrls(QList<QUrl>() << QUrl::fromLocalFile(filename), -1, false, false, false, false, true);
 
 }
 
 void PlaylistManager::Save(const int id, const QString &playlist_name, const QString &filename, const PlaylistSettings::PathType path_type) {
 
+  Playlist *playlist = nullptr;
   if (playlists_.contains(id)) {
-    Playlist *playlist = playlists_.value(id).p;
-    // The restored items are only inserted when the playlist is restored, so the playlist is saved then, otherwise the file would only have the items added while restoring.
-    if (playlist->is_restoring()) {
-      QObject::connect(playlist, &Playlist::RestoreDone, this, [this, playlist, playlist_name, filename, path_type]() { parser_->Save(playlist_name, playlist->GetAllSongs(), filename, path_type); }, Qt::SingleShotConnection);
-    }
-    else {
-      parser_->Save(playlist_name, playlist->GetAllSongs(), filename, path_type);
-    }
+    playlist = playlists_.value(id).p;
   }
-  else {
-    // Playlist is not in the playlist manager: probably save action was triggered from the left sidebar and the playlist isn't loaded.
-    QFuture<SongList> future = QtConcurrent::run(&PlaylistBackend::GetPlaylistSongs, playlist_backend_, id);
-    QFutureWatcher<SongList> *watcher = new QFutureWatcher<SongList>(this);
-    QObject::connect(watcher, &QFutureWatcher<SongList>::finished, this, [this, watcher, playlist_name, filename, path_type]() {
-      ItemsLoadedForSavePlaylist(playlist_name, watcher->result(), filename, path_type);
-      watcher->deleteLater();
-    });
-    watcher->setFuture(future);
+  else if (closed_playlists_.contains(id)) {
+    playlist = closed_playlists_.value(id).playlist;
   }
+
+  if (playlist && !playlist->has_unrestored_items()) {
+    parser_->Save(playlist_name, playlist->GetAllSongs(), filename, path_type);
+    return;
+  }
+
+  // The playlist isn't loaded, like when it's saved from the playlist list, or it's restoring, or could not be restored, then it only has the items added since then, which are inserted after the restored items.
+  // The songs are read from the database instead of waiting for the playlist to be restored, since it can be cleared or closed before that.
+  const SongList added_songs = playlist ? playlist->GetAllSongs() : SongList();
+  QFutureWatcher<SongList> *watcher = new QFutureWatcher<SongList>(this);
+  QObject::connect(watcher, &QFutureWatcher<SongList>::finished, this, [this, watcher, added_songs, playlist_name, filename, path_type]() {
+    watcher->deleteLater();
+    if (watcher->future().resultCount() == 0) return;
+    ItemsLoadedForSavePlaylist(playlist_name, watcher->result() + added_songs, filename, path_type);
+  });
+  watcher->setFuture(playlist_backend_->GetPlaylistSongsAsync(id));
 
 }
 
@@ -511,6 +545,7 @@ void PlaylistManager::UnregisterPlaylist(Playlist *playlist) {
 
   QObject::disconnect(playlist, &Playlist::CurrentSongChanged, this, &PlaylistManager::CurrentSongChanged);
   QObject::disconnect(playlist, &Playlist::CurrentSongMetadataChanged, this, &PlaylistManager::CurrentSongMetadataChanged);
+  QObject::disconnect(playlist, &Playlist::CurrentItemReplaced, this, &PlaylistManager::CurrentItemReplaced);
   QObject::disconnect(playlist, &Playlist::PlaylistChanged, this, &PlaylistManager::OneOfPlaylistsChanged);
   QObject::disconnect(playlist, &Playlist::QueueChanged, this, &PlaylistManager::OneOfPlaylistsQueueChanged);
   QObject::disconnect(playlist, &Playlist::PlaylistChanged, this, &PlaylistManager::UpdateSummaryText);
@@ -556,6 +591,12 @@ void PlaylistManager::SaveClosedPlaylist(const int id, Playlist *playlist) {
 
   playlist->SavePending();
 
+  // It's restored again before saving when that failed before, the changes are saved when that's done.
+  if (playlist->is_restoring()) {
+    it->restore_done_connection = QObject::connect(playlist, &Playlist::RestoreDone, this, [this, id, playlist]() { SaveClosedPlaylist(id, playlist); }, Qt::SingleShotConnection);
+    return;
+  }
+
   // The save is queued to the playlist backend, the playlist is kept until it's done, so it's used when it's opened again before that, rather than restoring it from the database without the changes.
   it->save_sequence = ++save_sequence_;
   it->save_generation = playlist->save_generation();
@@ -573,7 +614,8 @@ void PlaylistManager::ClosedPlaylistSaved(const int id, const quint64 sequence) 
 
   // It can have changed after the save was queued, like when songs which were still loading finished loading.
   // A newer save can already be queued behind this notification, the database doesn't have those changes yet, so a new notification is queued behind it.
-  if (playlist->has_pending_save() || playlist->save_generation() != it->save_generation) {
+  // It can also be restoring again, when that failed before, the changes are saved when that's done.
+  if (playlist->is_restoring() || playlist->has_pending_save() || playlist->save_generation() != it->save_generation) {
     SaveClosedPlaylist(id, playlist);
     return;
   }
@@ -615,9 +657,15 @@ void PlaylistManager::SetCurrentPlaylist(const int id) {
 
   Q_ASSERT(playlists_.contains(id));
 
-  // Save the scroll position for the current playlist.
-  if (playlists_.contains(current_)) {
-    playlists_[current_].scroll_position = playlist_container_->view()->verticalScrollBar()->value();
+  // Save the scroll position and the current index of the view for the current playlist.
+  // A playlist which is still restoring is empty, it's scrolled to the last played song when it's shown after it's restored.
+  if (playlists_.contains(current_) && !playlists_.value(current_).p->is_restoring()) {
+    Data &data = playlists_[current_];
+    data.scroll_position = playlist_container_->view()->verticalScrollBar()->value();
+    // The view can still show another playlist.
+    if (playlist_container_->view()->model() == data.p->filter()) {
+      data.view_index = playlist_container_->view()->currentIndex();
+    }
   }
 
   current_ = id;
@@ -673,7 +721,16 @@ void PlaylistManager::SetActivePaused() { active()->Paused(); }
 void PlaylistManager::SetActiveStopped() { active()->Stopped(); }
 
 void PlaylistManager::ChangePlaylistOrder(const QList<int> &ids) {
-  playlist_backend_->SetPlaylistOrder(ids);
+
+  // Only mark playlists which were open as closed.
+  // A playlist which could not be read at startup was never open, it must still be opened the next time.
+  QList<int> closed_ids;
+  for (const int id : std::as_const(opened_playlist_ids_)) {
+    if (!ids.contains(id)) closed_ids << id;
+  }
+
+  playlist_backend_->SetPlaylistOrder(ids, closed_ids);
+
 }
 
 void PlaylistManager::UpdateSummaryText() {
@@ -738,6 +795,12 @@ void PlaylistManager::UpdateCollectionSongs(const SongList &songs) {
         playlist->UpdateItemMetadata(item, song, false);
       }
     }
+  }
+
+  // The removed items are put back when the removal is undone, and the items of a restoring playlist are not inserted yet.
+  for (Playlist *playlist : std::as_const(playlists)) {
+    playlist->UpdateCollectionSongsInUndoCommands(songs);
+    playlist->UpdateCollectionSongsWhileRestoring(songs);
   }
 
 }
@@ -822,6 +885,13 @@ void PlaylistManager::Open(const int id) {
 void PlaylistManager::SetCurrentOrOpen(const int id) {
 
   Open(id);
+
+  // It's not opened when it can't be read from the database, or doesn't exist anymore, then keep the current playlist.
+  if (!playlists_.contains(id)) {
+    Q_EMIT Error(tr("Couldn't open playlist"));
+    return;
+  }
+
   SetCurrentPlaylist(id);
 
 }
@@ -832,9 +902,8 @@ bool PlaylistManager::IsPlaylistOpen(const int id) {
 
 void PlaylistManager::PlaySmartPlaylist(PlaylistGeneratorPtr generator, bool as_new, bool clear) {
 
-  if (as_new) {
-    New(generator->name());
-  }
+  // Don't clear or add to the current playlist instead.
+  if (as_new && !New(generator->name())) return;
 
   if (clear) {
     current()->Clear();

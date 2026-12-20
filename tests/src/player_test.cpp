@@ -17,6 +17,9 @@
  *
  */
 
+#include "config.h"
+
+#include <atomic>
 #include <optional>
 #include <memory>
 
@@ -24,16 +27,33 @@
 
 #include <gst/gst.h>
 
+#include <QAbstractItemView>
+#include <QAtomicInt>
+#include <QByteArray>
 #include <QCoreApplication>
+#include <QEvent>
+#include <QHeaderView>
+#include <QImage>
+#include <QItemSelection>
+#include <QItemSelectionModel>
 #include <QList>
 #include <QMetaObject>
+#include <QModelIndex>
+#include <QObject>
+#include <QPixmap>
+#include <QPoint>
+#include <QRegion>
 #include <QScopeGuard>
 #include <QSignalSpy>
 #include <QString>
 #include <QTemporaryDir>
+#include <QTest>
 #include <QThread>
+#include <QUndoStack>
 #include <QUrl>
+#include <QUuid>
 #include <QDateTime>
+#include <QtEvents>
 
 #include "includes/shared_ptr.h"
 #include "constants/timeconstants.h"
@@ -49,16 +69,25 @@
 #include "collection/collectionmanager.h"
 #include "constants/backendsettings.h"
 #include "constants/behavioursettings.h"
+#include "constants/playlistsettings.h"
 #include "covermanager/albumcoverloader.h"
 #include "covermanager/currentalbumcoverloader.h"
 #include "playlist/playlist.h"
 #include "playlist/playlistbackend.h"
 #include "playlist/playlistcontainer.h"
+#include "playlist/playlistfilter.h"
 #include "playlist/playlistitem.h"
 #include "playlist/playlistmanager.h"
 #include "playlist/playlistsequence.h"
+#include "playlist/playlistview.h"
+#include "queue/queue.h"
+#include "smartplaylists/playlistgenerator.h"
 #include "tagger/taggerclient.h"
 #include "mock_settingsprovider.h"
+
+#ifdef HAVE_MOODBAR
+#  include "moodbar/moodbarloader.h"
+#endif
 
 using std::make_shared;
 using namespace Qt::Literals::StringLiterals;
@@ -142,6 +171,34 @@ class TestEngine : public EngineBase {
   quint64 played_offset_nanosec = 0;
   QList<QUrl> played_urls;
   QList<QUrl> preloaded_urls;
+};
+
+// Generates songs with increasing numbers for a dynamic playlist.
+class TestDynamicGenerator : public PlaylistGenerator {
+ public:
+  Type type() const override { return Type::Query; }
+  void Load(const QByteArray &data) override { Q_UNUSED(data) }
+  QByteArray Save() const override { return QByteArray(); }
+  bool is_dynamic() const override { return true; }
+  int GetDynamicFuture() override { return 4; }
+  PlaylistItemPtrList Generate() override { return GenerateMore(GetDynamicFuture()); }
+  PlaylistItemPtrList GenerateMore(const int count) override {
+    PlaylistItemPtrList items;
+    if (no_more_items) return items;
+    for (int i = 0; i < count; ++i) {
+      const QString title = u"generated"_s + QString::number(next_number_.fetchAndAddRelaxed(1));
+      Song song(Song::Source::Stream);
+      song.Init(title, u"Artist"_s, u"Album"_s, 123);
+      song.set_url(QUrl(u"test:"_s + title));
+      items << PlaylistItem::NewFromSong(song);
+    }
+    return items;
+  }
+
+  std::atomic<bool> no_more_items = false;
+
+ private:
+  QAtomicInt next_number_;
 };
 
 }  // namespace
@@ -343,6 +400,20 @@ class PlayerTest : public ::testing::Test {
     s.remove("playback_playlist");
     s.remove("playback_position");
     s.endGroup();
+  }
+
+  // Playback stops at the first track which fails to load by default.
+  void SetContinueOnError(const bool enabled) {
+    Settings s;
+    s.beginGroup(PlaylistSettings::kSettingsGroup);
+    if (enabled) {
+      s.setValue(PlaylistSettings::kContinueOnError, true);
+    }
+    else {
+      s.remove(PlaylistSettings::kContinueOnError);
+    }
+    s.endGroup();
+    player_->ReloadSettings();
   }
 
   static void RemoveCrossfadeSettings() {
@@ -667,6 +738,310 @@ TEST_F(PlayerTest, PreviousRestartingTrackDoesNotCountSkip) {
 
 }
 
+// Regression test: when stopped, Next played nothing with repeat album and "Stop after each track", and Previous played nothing.
+TEST_F(PlayerTest, NextAndPreviousPlayWhenStopped) {
+
+  UseTestEngine();
+  Playlist *playlist = playlist_manager_->active();
+  playlist->InsertItems(PlaylistItemPtrList() << MakeItem(u"third"_s) << MakeItem(u"fourth"_s));
+  ASSERT_EQ(4, playlist->rowCount());
+
+  for (const PlaylistSequence::RepeatMode repeat_mode : {PlaylistSequence::RepeatMode::Off, PlaylistSequence::RepeatMode::Album, PlaylistSequence::RepeatMode::OneByOne}) {
+    SCOPED_TRACE(static_cast<int>(repeat_mode));
+    sequence_.SetRepeatMode(repeat_mode);
+    PlayTrackLoadingAsynchronously(1);
+    if (HasFatalFailure()) return;
+
+    player_->Stop();
+    ASSERT_EQ(-1, playlist->current_row());
+    player_->Next();
+    EXPECT_EQ(2, playlist->current_row());
+    ASSERT_TRUE(player_->GetCurrentItem());
+    EXPECT_EQ(u"third"_s, player_->GetCurrentItem()->EffectiveMetadata().title());
+
+    player_->Stop();
+    player_->Previous();
+    EXPECT_EQ(1, playlist->current_row());
+    ASSERT_TRUE(player_->GetCurrentItem());
+    EXPECT_EQ(u"second"_s, player_->GetCurrentItem()->EffectiveMetadata().title());
+  }
+
+}
+
+// Regression test: when playback stopped after a track, Next skipped the track which was going to play next, a queued track was not played at all.
+TEST_F(PlayerTest, NextPlaysTrackWhichPlaybackStoppedBefore) {
+
+  UseTestEngine();
+  Playlist *playlist = playlist_manager_->active();
+  playlist->InsertItems(PlaylistItemPtrList() << MakeItem(u"third"_s) << MakeItem(u"fourth"_s));
+  ASSERT_EQ(4, playlist->rowCount());
+  const auto play_first_track = [this]() {
+    PlayTrackLoadingAsynchronously(0);
+    LoadSucceeded(QUrl(u"test:first"_s), QUrl(u"https://example.com/first"_s));
+  };
+
+  // Stop after this track.
+  play_first_track();
+  if (HasFatalFailure()) return;
+  player_->StopAfterCurrent();
+  TrackEnded();
+  ASSERT_EQ(-1, playlist->current_row());
+  ASSERT_EQ(1, playlist->last_played_row());
+  // Stopping again doesn't change it.
+  player_->Stop();
+  EXPECT_EQ(1, playlist->next_row());
+  player_->Next();
+  EXPECT_EQ(1, playlist->current_row());
+  EXPECT_EQ(2, playlist->next_row());
+
+  // The track was played now, so Next continues after it.
+  player_->Stop();
+  EXPECT_EQ(2, playlist->next_row());
+
+  // Previous plays the track which playback stopped after.
+  play_first_track();
+  if (HasFatalFailure()) return;
+  player_->StopAfterCurrent();
+  TrackEnded();
+  player_->Previous();
+  EXPECT_EQ(0, playlist->current_row());
+
+  // The track is skipped when it's selected to be skipped.
+  play_first_track();
+  if (HasFatalFailure()) return;
+  player_->StopAfterCurrent();
+  TrackEnded();
+  playlist->item_at(1)->SetShouldSkip(true);
+  EXPECT_EQ(2, playlist->next_row());
+  playlist->item_at(1)->SetShouldSkip(false);
+  EXPECT_EQ(1, playlist->next_row());
+
+  // Stop after each track, also when Next stops the playing track.
+  sequence_.SetRepeatMode(PlaylistSequence::RepeatMode::OneByOne);
+  for (const bool ended : {true, false}) {
+    SCOPED_TRACE(ended);
+    play_first_track();
+    if (HasFatalFailure()) return;
+    if (ended) {
+      TrackEnded();
+    }
+    else {
+      player_->Next();
+    }
+    ASSERT_EQ(-1, playlist->current_row());
+    player_->Next();
+    EXPECT_EQ(1, playlist->current_row());
+  }
+
+  // The track from the queue is played first, then the tracks which are still queued.
+  play_first_track();
+  if (HasFatalFailure()) return;
+  playlist->queue()->ToggleTracks(QModelIndexList() << playlist->index(3, 0) << playlist->index(2, 0));
+  TrackEnded();
+  ASSERT_EQ(-1, playlist->current_row());
+  player_->Next();
+  EXPECT_EQ(3, playlist->current_row());
+  EXPECT_EQ(2, playlist->next_row());
+  playlist->queue()->Clear();
+
+  // With repeat track, the same track is next, but it was already played, and Next overrides it.
+  sequence_.SetRepeatMode(PlaylistSequence::RepeatMode::Track);
+  play_first_track();
+  if (HasFatalFailure()) return;
+  player_->StopAfterCurrent();
+  TrackEnded();
+  ASSERT_EQ(-1, playlist->current_row());
+  ASSERT_EQ(0, playlist->last_played_row());
+  player_->Next();
+  EXPECT_EQ(1, playlist->current_row());
+
+}
+
+// Regression test: in a dynamic playlist, Previous played another track when the previous track was after the current track, since it's moved after the history when it's set as the current track.
+TEST_F(PlayerTest, PreviousInDynamicPlaylistPlaysPreviousTrack) {
+
+  Playlist *playlist = playlist_manager_->active();
+  playlist->InsertSmartPlaylist(make_shared<TestDynamicGenerator>());
+  ASSERT_TRUE(playlist->is_dynamic());
+  ASSERT_TRUE(QTest::qWaitFor([playlist]() { return playlist->rowCount() >= 6; }));
+
+  for (int row = 0; row < 4; ++row) {
+    PlayTrackLoadingAsynchronously(row);
+    if (HasFatalFailure()) return;
+    ASSERT_EQ(row, playlist->current_row());
+  }
+  const PlaylistItemPtr previous_item = player_->GetCurrentItem();
+
+  // A track in the history is played again, so the tracks after it are not in the history anymore.
+  PlayTrackLoadingAsynchronously(0);
+  if (HasFatalFailure()) return;
+  ASSERT_EQ(3, playlist->previous_row());
+
+  player_->Previous();
+
+  EXPECT_EQ(previous_item, player_->GetCurrentItem());
+  EXPECT_EQ(previous_item, playlist->current_item());
+  EXPECT_EQ(1, playlist->current_row());
+
+}
+
+// Regression test: when the playing track and all the upcoming tracks of a dynamic playlist were removed, like when their files are deleted, playback stopped, since the new tracks were still being generated.
+TEST_F(PlayerTest, NextWaitsForTracksOfDynamicPlaylist) {
+
+  UseTestEngine();
+  Playlist *playlist = playlist_manager_->active();
+  const SharedPtr<TestDynamicGenerator> generator = make_shared<TestDynamicGenerator>();
+  playlist->InsertSmartPlaylist(generator);
+  ASSERT_TRUE(playlist->is_dynamic());
+  // Removes the playing track and all the tracks after it, the tracks before it are kept.
+  const auto remove_upcoming = [this, playlist]() {
+    ASSERT_TRUE(QTest::qWaitFor([playlist]() { return playlist->dynamic_future_length() >= 4; }, 5000));
+    PlayTrackLoadingAsynchronously(playlist->dynamic_history_length());
+    ASSERT_TRUE(QTest::qWaitFor([playlist]() { return playlist->dynamic_future_length() >= 4; }, 5000));
+    const QUrl url = player_->GetCurrentItem()->OriginalUrl();
+    LoadSucceeded(url, QUrl(u"https://example.com/stream"_s));
+    ASSERT_GT(playlist->current_row(), 0);
+    ASSERT_TRUE(playlist->removeRows(playlist->current_row(), playlist->rowCount() - playlist->current_row()));
+    ASSERT_EQ(-1, playlist->current_row());
+    ASSERT_EQ(-1, playlist->next_row());
+  };
+  PlayTrackLoadingAsynchronously(0);
+  if (HasFatalFailure()) return;
+  QSignalSpy spy_finished(&*player_, &Player::PlaylistFinished);
+
+  for (const bool ended : {false, true}) {
+    SCOPED_TRACE(ended);
+    remove_upcoming();
+    if (HasFatalFailure()) return;
+    const PlaylistItemPtr removed_item = player_->GetCurrentItem();
+    if (ended) {
+      TrackEnded();
+    }
+    else {
+      player_->Next();
+      // Pressed again.
+      player_->Next();
+    }
+    EXPECT_TRUE(QTest::qWaitFor([playlist]() { return playlist->current_row() != -1; }, 5000));
+    ASSERT_TRUE(player_->GetCurrentItem());
+    EXPECT_NE(removed_item, player_->GetCurrentItem());
+    EXPECT_EQ(playlist->current_item(), player_->GetCurrentItem());
+    // Only one track is started, the one after the history.
+    EXPECT_TRUE(QTest::qWaitFor([playlist]() { return playlist->dynamic_future_length() >= 4; }, 5000));
+    EXPECT_EQ(playlist->dynamic_history_length() - 1, playlist->current_row());
+    EXPECT_EQ(4, playlist->dynamic_future_length());
+  }
+  EXPECT_EQ(0, spy_finished.count());
+
+  // Stopping while waiting doesn't start the next track.
+  remove_upcoming();
+  if (HasFatalFailure()) return;
+  player_->Next();
+  player_->Stop();
+  ASSERT_TRUE(QTest::qWaitFor([playlist]() { return playlist->dynamic_future_length() >= 4; }, 5000));
+  QCoreApplication::processEvents();
+  EXPECT_EQ(-1, playlist->current_row());
+  EXPECT_FALSE(player_->GetCurrentItem());
+
+  // Playback stops when there are no more tracks.
+  remove_upcoming();
+  if (HasFatalFailure()) return;
+  ASSERT_TRUE(QTest::qWaitFor([playlist]() { return playlist->dynamic_future_length() >= 4; }, 5000));
+  generator->no_more_items = true;
+  ASSERT_TRUE(playlist->removeRows(playlist->dynamic_history_length(), playlist->dynamic_future_length()));
+  player_->Next();
+  EXPECT_EQ(0, spy_finished.count());
+  EXPECT_TRUE(QTest::qWaitFor([&spy_finished]() { return spy_finished.count() > 0; }, 5000));
+  EXPECT_FALSE(player_->GetCurrentItem());
+  EXPECT_FALSE(playlist->is_dynamic());
+
+}
+
+// Regression test: when Previous restarts the current track, it did nothing when stopped, or when the current track was removed.
+TEST_F(PlayerTest, PreviousWithoutCurrentTrackPlaysPreviousTrack) {
+
+  Playlist *playlist = playlist_manager_->active();
+  playlist->InsertItems(PlaylistItemPtrList() << MakeItem(u"third"_s));
+
+  for (const bool remove : {false, true}) {
+    SCOPED_TRACE(remove);
+    UseRestartBehaviourWithLastPressed(QDateTime::currentDateTime().addSecs(-10));
+    PlayTrackLoadingAsynchronously(2);
+    if (HasFatalFailure()) return;
+    playlist->reset_played_indexes();
+    if (remove) {
+      playlist->removeRow(2);
+    }
+    else {
+      player_->Stop();
+    }
+    ASSERT_EQ(-1, playlist->current_row());
+    EXPECT_FALSE(player_->PreviousWouldRestartTrack());
+    player_->Previous();
+    EXPECT_EQ(1, playlist->current_row());
+  }
+
+}
+
+// Regression test: with repeat, playback stopped after the current track when the filter had no matches, so queued tracks were not played, and the track was not repeated.
+TEST_F(PlayerTest, NextWithRepeatAndFilterWithoutMatches) {
+
+  UseTestEngine();
+  const auto cleanup = qScopeGuard([this]() { SetContinueOnError(false); });
+  SetContinueOnError(true);
+  Playlist *playlist = playlist_manager_->active();
+  playlist->InsertItems(PlaylistItemPtrList() << MakeItem(u"third"_s));
+  playlist->filter()->SetFilterString(u"nomatch"_s);
+  ASSERT_EQ(0, playlist->filter()->rowCount());
+  const auto play_first_track = [this]() {
+    PlayTrackLoadingAsynchronously(0);
+    LoadSucceeded(QUrl(u"test:first"_s), QUrl(u"https://example.com/first"_s));
+  };
+
+  sequence_.SetRepeatMode(PlaylistSequence::RepeatMode::Playlist);
+  play_first_track();
+  if (HasFatalFailure()) return;
+  playlist->queue()->ToggleTracks(QModelIndexList() << playlist->index(1, 0) << playlist->index(2, 0));
+  TrackEnded();
+  EXPECT_EQ(1, playlist->current_row());
+
+  // The next queued track is also played when a queued track fails to load.
+  LoadFailed(QUrl(u"test:second"_s));
+  EXPECT_TRUE(QTest::qWaitFor([playlist]() { return playlist->current_row() == 2; }, 5000));
+  EXPECT_TRUE(playlist->queue()->is_empty());
+
+  // There is nothing left to play.
+  LoadSucceeded(QUrl(u"test:third"_s), QUrl(u"https://example.com/third"_s));
+  TrackEnded();
+  EXPECT_EQ(-1, playlist->current_row());
+
+  sequence_.SetRepeatMode(PlaylistSequence::RepeatMode::Track);
+  play_first_track();
+  if (HasFatalFailure()) return;
+  TrackEnded();
+  EXPECT_EQ(0, playlist->current_row());
+
+}
+
+// With repeat, playback stops when none of the tracks can be played.
+TEST_F(PlayerTest, RepeatStopsWhenAllTracksFail) {
+
+  UseTestEngine();
+  const auto cleanup = qScopeGuard([this]() { SetContinueOnError(false); });
+  SetContinueOnError(true);
+  url_handler_.load_error = true;
+
+  for (const PlaylistSequence::RepeatMode repeat_mode : {PlaylistSequence::RepeatMode::Playlist, PlaylistSequence::RepeatMode::Track}) {
+    SCOPED_TRACE(static_cast<int>(repeat_mode));
+    sequence_.SetRepeatMode(repeat_mode);
+    url_handler_.started_urls.clear();
+    player_->PlayAt(0, false, 0, EngineBase::TrackChangeType::Manual, Playlist::AutoScroll::Never, true);
+    EXPECT_TRUE(QTest::qWaitFor([this]() { return playlist_manager_->active()->current_row() == -1; }, 5000));
+    EXPECT_EQ(2, url_handler_.started_urls.count());
+  }
+
+}
+
 // Regression test: playing an index which is not in the playlist, like the next track in the queue when double clicking the only track in the queue removed it, took the current track as skipped, and cleared the current track while the engine still had it.
 TEST_F(PlayerTest, PlayingIndexNotInPlaylistKeepsCurrentTrack) {
 
@@ -931,6 +1306,277 @@ TEST_F(PlayerTest, ChangingTrackDoesNotEmitSeeked) {
   if (HasFatalFailure()) return;
 
   EXPECT_EQ(0, spy_seeked.count());
+
+}
+
+// Regression test: when the playing track finished loading, like when the tags of an audio CD were received, the player kept the old item, so the new tags were not used for scrobbling.
+TEST_F(PlayerTest, PlayingItemIsUpdatedWhenItFinishedLoading) {
+
+  UseTestEngine();
+  Playlist *playlist = playlist_manager_->active();
+  const auto make_song = [](const Song::Source source, const QString &url, const QString &title) {
+    Song song(source);
+    song.Init(title, u"Artist"_s, u"Album"_s, 123);
+    song.set_url(QUrl(url));
+    return song;
+  };
+
+  // The item is updated when the loaded song has the same source, and replaced when it has another source.
+  for (const Song::Source source : {Song::Source::LocalFile, Song::Source::CDDA}) {
+    SCOPED_TRACE(static_cast<int>(source));
+    playlist->Clear();
+    playlist->InsertItems(PlaylistItemPtrList() << PlaylistItem::NewFromSong(make_song(Song::Source::LocalFile, u"test:first"_s, u"first"_s)) << PlaylistItem::NewFromSong(make_song(Song::Source::LocalFile, u"test:second"_s, u"second"_s)));
+    PlayTrackLoadingAsynchronously(0);
+    if (HasFatalFailure()) return;
+    LoadSucceeded(QUrl(u"test:first"_s), QUrl(u"https://example.com/first"_s));
+    const PlaylistItemPtr item = player_->GetCurrentItem();
+    ASSERT_EQ(playlist->current_item(), item);
+    const QUuid uuid = item->uuid();
+
+    QSignalSpy spy_song_changed(&*playlist_manager_, &PlaylistManager::CurrentSongChanged);
+
+    // Another track finished loading.
+    playlist->UpdateItems(SongList() << make_song(source, u"test:second"_s, u"Second loaded"_s));
+    EXPECT_EQ(u"Second loaded"_s, playlist->item_at(1)->EffectiveMetadata().title());
+    EXPECT_EQ(u"first"_s, player_->GetCurrentItem()->EffectiveMetadata().title());
+    EXPECT_EQ(0, spy_song_changed.count());
+
+    // The player already has the new item when the song change is sent.
+    QString player_title;
+    const QMetaObject::Connection connection = QObject::connect(&*playlist_manager_, &PlaylistManager::CurrentSongChanged, &*player_, [this, &player_title]() { player_title = player_->GetCurrentItem()->EffectiveMetadata().title(); });
+    playlist->UpdateItems(SongList() << make_song(source, u"test:first"_s, u"First loaded"_s));
+    QObject::disconnect(connection);
+    ASSERT_TRUE(player_->GetCurrentItem());
+    EXPECT_EQ(source == Song::Source::LocalFile, player_->GetCurrentItem() == item);
+    EXPECT_EQ(playlist->current_item(), player_->GetCurrentItem());
+    EXPECT_EQ(u"First loaded"_s, player_->GetCurrentItem()->EffectiveMetadata().title());
+    EXPECT_EQ(u"First loaded"_s, player_title);
+    ASSERT_EQ(1, spy_song_changed.count());
+    EXPECT_EQ(u"First loaded"_s, spy_song_changed.first().first().value<Song>().title());
+    // It's the same track for MPRIS.
+    EXPECT_EQ(uuid, player_->GetCurrentItem()->uuid());
+  }
+
+}
+
+// Regression test: when the playlist of the playing song was closed, or the song was removed, the position was saved with another song, which was resumed from that position at the next start.
+TEST_F(PlayerTest, SavesPlaybackStatusOnlyForLastPlayedSong) {
+
+  const auto cleanup = qScopeGuard([]() { RemoveResumeSettings(); });
+  const auto saved_state = []() {
+    Settings s;
+    s.beginGroup("Player");
+    return static_cast<EngineBase::State>(s.value("playback_state").toInt());
+  };
+  const auto saved_playlist = []() {
+    Settings s;
+    s.beginGroup("Player");
+    return s.value("playback_playlist").toInt();
+  };
+
+  UseTestEngine();
+  playlist_manager_->New(u"Second"_s);
+  const int id = playlist_manager_->current_id();
+  Playlist *playlist = playlist_manager_->playlist(id);
+  playlist->InsertItems(PlaylistItemPtrList() << MakeItem(u"third"_s) << MakeItem(u"fourth"_s));
+  playlist_manager_->SetActivePlaylist(id);
+  PlayTrackLoadingAsynchronously(1);
+  if (HasFatalFailure()) return;
+  LoadSucceeded(QUrl(u"test:fourth"_s), QUrl(u"https://example.com/fourth"_s));
+
+  for (const EngineBase::State state : {EngineBase::State::Playing, EngineBase::State::Paused}) {
+    EngineStateChanged(state);
+    player_->SavePlaybackStatus();
+    EXPECT_EQ(state, saved_state());
+    EXPECT_EQ(id, saved_playlist());
+  }
+
+  // The song is removed, then the removal is undone.
+  ASSERT_TRUE(playlist->removeRow(1));
+  player_->SavePlaybackStatus();
+  EXPECT_EQ(EngineBase::State::Empty, saved_state());
+  EXPECT_EQ(-1, saved_playlist());
+  playlist->undo_stack()->undo();
+  player_->SavePlaybackStatus();
+  EXPECT_EQ(EngineBase::State::Paused, saved_state());
+  EXPECT_EQ(id, saved_playlist());
+
+  // The playlist is closed, another song was the last played song in the playlist which is active then.
+  ASSERT_TRUE(playlist_manager_->Close(id));
+  ASSERT_NE(id, playlist_manager_->active_id());
+  playlist_manager_->active()->set_current_row(1);
+  ASSERT_TRUE(player_->GetCurrentItem());
+  player_->SavePlaybackStatus();
+  EXPECT_EQ(EngineBase::State::Empty, saved_state());
+  EXPECT_EQ(-1, saved_playlist());
+
+}
+
+class PlayerRatingHoverTest : public PlayerTest {
+ protected:
+  void SetUp() override {
+    PlayerTest::SetUp();
+    Settings s;
+    s.beginGroup(PlaylistSettings::kSettingsGroup);
+    s.setValue(PlaylistSettings::kShowBars, true);
+    s.setValue(PlaylistSettings::kGlowEffect, false);
+    s.endGroup();
+  }
+
+  void TearDown() override {
+    Settings().remove(QLatin1String(PlaylistSettings::kSettingsGroup));
+    PlayerTest::TearDown();
+  }
+
+  // Shows the rating column of a playlist with collection songs, the first one is the playing song.
+  void ShowRatings(PlaylistView &view, const int song_count) {
+    Playlist *playlist = playlist_manager_->active();
+    playlist->Clear();
+    PlaylistItemPtrList items;
+    for (int id = 1; id <= song_count; ++id) {
+      Song song(Song::Source::Collection);
+      song.Init(u"Title"_s, u"Artist"_s, u"Album"_s, 123);
+      song.set_id(id);
+      song.set_url(QUrl::fromLocalFile(u"/music/%1.flac"_s.arg(id)));
+      items << PlaylistItem::NewFromSong(song);
+    }
+    playlist->InsertItems(items);
+    playlist->set_current_row(0);
+
+#ifdef HAVE_MOODBAR
+    const SharedPtr<MoodbarLoader> moodbar_loader = make_shared<MoodbarLoader>();
+    view.Init(player_, playlist_manager_, collection_backend_, moodbar_loader, current_albumcover_loader_);
+#else
+    view.Init(player_, playlist_manager_, collection_backend_, current_albumcover_loader_);
+#endif
+    view.setSelectionMode(QAbstractItemView::ExtendedSelection);
+    view.setModel(playlist->filter());
+    view.SetPlaylist(playlist);
+    view.ReloadSettings();
+    view.setHeaderHidden(true);
+    for (int column = 0; column < view.header()->count(); ++column) {
+      view.header()->setSectionHidden(column, column != kRatingColumn);
+    }
+    view.resize(300, 300);
+    view.show();
+    ASSERT_TRUE(QTest::qWaitForWindowExposed(&view));
+    ASSERT_TRUE(view.model()->index(1, kRatingColumn).data(Playlist::Role_CanSetRating).toBool());
+  }
+
+  static void MoveMouse(const PlaylistView &view, const QPoint position) {
+    QMouseEvent event(QEvent::MouseMove, position, view.viewport()->mapToGlobal(position), Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(view.viewport(), &event);
+  }
+
+  static QImage RatingImage(const PlaylistView &view, const int row) {
+    return view.viewport()->grab(view.visualRect(view.model()->index(row, kRatingColumn))).toImage();
+  }
+
+  static constexpr int kRatingColumn = static_cast<int>(Playlist::Column::Rating);
+};
+
+// Regression test: hovering the rating of a selected song shows the new rating on all selected songs, but not on the playing song, and the playing song could keep showing it afterwards.
+TEST_F(PlayerRatingHoverTest, HoveredRatingIsShownOnSelectedPlayingSong) {
+
+  PlaylistView view;
+  ShowRatings(view, 2);
+  if (HasFatalFailure()) return;
+  view.selectAll();
+  ASSERT_TRUE(view.selectionModel()->isSelected(view.model()->index(0, kRatingColumn)));
+  ASSERT_TRUE(view.selectionModel()->isSelected(view.model()->index(1, kRatingColumn)));
+
+  // Painting the whole view caches the playing row.
+  view.viewport()->grab();
+  const QImage not_hovered = RatingImage(view, 0);
+  MoveMouse(view, view.visualRect(view.model()->index(1, kRatingColumn)).center());
+  view.viewport()->grab();
+  EXPECT_NE(not_hovered, RatingImage(view, 0));
+
+  // The mouse is moved below the songs.
+  MoveMouse(view, QPoint(10, 290));
+  view.viewport()->grab();
+  EXPECT_EQ(not_hovered, RatingImage(view, 0));
+
+}
+
+// Counts how many times the list of all selected cells is made.
+class CountingPlaylistView : public PlaylistView {
+ public:
+  QModelIndexList selectedIndexes() const override {
+    ++selected_indexes_count;
+    return PlaylistView::selectedIndexes();
+  }
+
+  mutable int selected_indexes_count = 0;
+};
+
+// Collects the region which is painted.
+class PaintRegionFilter : public QObject {
+ public:
+  bool eventFilter(QObject *object, QEvent *event) override {
+    if (event->type() == QEvent::Paint) region += static_cast<QPaintEvent*>(event)->region();
+    return QObject::eventFilter(object, event);
+  }
+
+  QRegion region;
+};
+
+// Regression test: a list of all selected cells was made twice for every mouse move over a rating, and searched for every painted rating, which was slow with many selected songs.
+TEST_F(PlayerRatingHoverTest, HoveringRatingOnlyUsesVisibleRows) {
+
+  CountingPlaylistView view;
+  ShowRatings(view, 200);
+  if (HasFatalFailure()) return;
+
+  // The rows 102 to 199 are selected, and the playlist is scrolled so the first visible row is row 100.
+  view.selectionModel()->select(QItemSelection(view.model()->index(102, 0), view.model()->index(199, view.model()->columnCount() - 1)), QItemSelectionModel::ClearAndSelect);
+  view.scrollTo(view.model()->index(100, kRatingColumn), QAbstractItemView::PositionAtTop);
+  const auto rating_rect = [&view](const int row) { return view.visualRect(view.model()->index(row, kRatingColumn)); };
+  ASSERT_EQ(100, view.indexAt(QPoint(0, 0)).row());
+  ASSERT_TRUE(view.viewport()->rect().contains(rating_rect(105)));
+  QCoreApplication::processEvents();
+  const QImage unselected = RatingImage(view, 101);
+  const QImage selected = RatingImage(view, 105);
+
+  PaintRegionFilter filter;
+  view.viewport()->installEventFilter(&filter);
+  const auto move_mouse = [&view, &filter](const QPoint position) {
+    filter.region = QRegion();
+    MoveMouse(view, position);
+    QCoreApplication::processEvents();
+  };
+  const auto is_painted = [&filter, &rating_rect](const int row) { return filter.region.contains(rating_rect(row).center()); };
+  view.selected_indexes_count = 0;
+
+  // A selected row, the last visible row can be partly visible.
+  const int last_row = view.indexAt(QPoint(0, view.viewport()->height() - 1)).row();
+  ASSERT_GT(last_row, 105);
+  move_mouse(rating_rect(103).center());
+  EXPECT_TRUE(is_painted(103));
+  EXPECT_TRUE(is_painted(105));
+  EXPECT_TRUE(filter.region.intersects(rating_rect(last_row)));
+  EXPECT_FALSE(is_painted(101));
+  EXPECT_NE(selected, RatingImage(view, 105));
+  EXPECT_EQ(unselected, RatingImage(view, 101));
+
+  // A row which isn't selected, the selected rows are painted without the hovered rating.
+  move_mouse(rating_rect(100).center());
+  EXPECT_TRUE(is_painted(100));
+  EXPECT_TRUE(is_painted(105));
+  EXPECT_EQ(selected, RatingImage(view, 105));
+  EXPECT_EQ(unselected, RatingImage(view, 101));
+  EXPECT_NE(unselected, RatingImage(view, 100));
+
+  // The mouse leaves the ratings.
+  move_mouse(rating_rect(103).center());
+  filter.region = QRegion();
+  QEvent leave_event(QEvent::Leave);
+  QCoreApplication::sendEvent(&view, &leave_event);
+  QCoreApplication::processEvents();
+  EXPECT_TRUE(is_painted(105));
+  EXPECT_EQ(selected, RatingImage(view, 105));
+
+  EXPECT_EQ(0, view.selected_indexes_count);
 
 }
 

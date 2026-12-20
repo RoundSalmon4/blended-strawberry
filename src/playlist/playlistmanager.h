@@ -26,8 +26,10 @@
 
 #include <QtGlobal>
 #include <QObject>
+#include <QPersistentModelIndex>
 #include <QItemSelectionModel>
 #include <QList>
+#include <QModelIndex>
 #include <QMap>
 #include <QSet>
 #include <QString>
@@ -64,6 +66,8 @@ class PlaylistManager : public PlaylistManagerInterface {
 
   ~PlaylistManager() override;
 
+  void ReloadSettings();
+
   int current_id() const override { return current_; }
   int active_id() const override { return active_; }
 
@@ -83,6 +87,8 @@ class PlaylistManager : public PlaylistManagerInterface {
   QItemSelection selection(const int id) const override;
   QItemSelection current_selection() const override { return selection(current_id()); }
   QItemSelection active_selection() const override { return selection(active_id()); }
+  // The index which was current in the view when the playlist was shown the last time, or an invalid index.
+  QModelIndex view_index(const int id) const;
 
   QString GetPlaylistName(const int index) const override { return playlists_[index].name; }
   bool IsPlaylistFavorite(const int index) const { return playlists_[index].p->is_favorite(); }
@@ -100,7 +106,7 @@ class PlaylistManager : public PlaylistManagerInterface {
   void SavePendingPlaylistsAsync();
 
  public Q_SLOTS:
-  void New(const QString &name, const SongList &songs = SongList(), const QString &special_type = QString()) override;
+  bool New(const QString &name, const SongList &songs = SongList(), const QString &special_type = QString()) override;
   void Load(const QString &filename) override;
   void Save(const int id, const QString &playlist_name, const QString &filename, const PlaylistSettings::PathType path_type) override;
   // Display a file dialog to let user choose a file before saving the file
@@ -180,10 +186,11 @@ class PlaylistManager : public PlaylistManagerInterface {
 
  private:
   struct Data {
-    explicit Data(Playlist *_p = nullptr, const QString &_name = QString()) : p(_p), name(_name), scroll_position(0) {}
+    explicit Data(Playlist *_p = nullptr, const QString &_name = QString()) : p(_p), name(_name), scroll_position(-1) {}
     Playlist *p;
     QString name;
     QItemSelection selection;
+    QPersistentModelIndex view_index;
     int scroll_position;
   };
 
@@ -209,6 +216,8 @@ class PlaylistManager : public PlaylistManagerInterface {
   int current_;
   int active_;
 
+  bool auto_sort_;
+
   // Closed favorite playlists, kept until their pending changes are saved, they are used again when they are opened before that.
   struct ClosedPlaylist {
     Playlist *playlist;
@@ -221,6 +230,9 @@ class PlaylistManager : public PlaylistManagerInterface {
   };
   QMap<int, ClosedPlaylist> closed_playlists_;
   quint64 save_sequence_;
+
+  // All the playlists which have been open since startup, also when they are closed now.
+  QSet<int> opened_playlist_ids_;
 };
 
 #endif  // PLAYLISTMANAGER_H

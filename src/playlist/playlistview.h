@@ -28,6 +28,7 @@
 #include <QObject>
 #include <QAbstractItemDelegate>
 #include <QAbstractItemModel>
+#include <QPersistentModelIndex>
 #include <QStyleOptionViewItem>
 #include <QAbstractItemView>
 #include <QTreeView>
@@ -39,6 +40,7 @@
 #include <QColor>
 #include <QRect>
 #include <QRegion>
+#include <QStyle>
 #include <QStyleOption>
 #include <QPoint>
 #include <QBasicTimer>
@@ -100,6 +102,12 @@ class PlaylistView : public QTreeView {
   void SetPlaylist(Playlist *playlist);
   void RemoveSelected();
 
+  // True while an edit is written to the playlist.
+  bool is_committing_edit() const { return committing_edit_; }
+  // The rows of the playlist which were selected when the edit being written was finished.
+  // The edit can remove the edited row from the filter, or change the playing song, which changes the selection before the playlist tells that the editing finished.
+  QList<QPersistentModelIndex> edited_selection() const { return edited_selection_; }
+
   void SetReadOnlySettings(const bool read_only) { read_only_settings_ = read_only; }
 
   Playlist *playlist() const { return playlist_; }
@@ -156,6 +164,7 @@ class PlaylistView : public QTreeView {
 
   // QAbstractItemView
   void rowsInserted(const QModelIndex &parent, const int start, const int end) override;
+  void commitData(QWidget *editor) override;
   void closeEditor(QWidget *editor, const QAbstractItemDelegate::EndEditHint hint) override;
   void startDrag(const Qt::DropActions drop_actions) override;
 
@@ -179,6 +188,7 @@ class PlaylistView : public QTreeView {
   void AlbumCoverLoaded(const Song &song, const AlbumCoverLoaderResult &result = AlbumCoverLoaderResult());
   void DynamicModeChanged(const bool dynamic);
   void SetRatingLockStatus(const bool state);
+  void UpdateVisibleSelectedRatings();
   void RatingHoverIn(const QModelIndex &idx, const QPoint pos);
   void RatingHoverOut();
   void SortStateChanged(const bool is_sorted, const Playlist::Column column, const Qt::SortOrder sort_order);
@@ -190,6 +200,8 @@ class PlaylistView : public QTreeView {
   void ReloadBarPixmaps();
   QList<QPixmap> LoadBarPixmap(const QString &filename, const bool keep_aspect_ratio);
   void LoadTinyPlayPausePixmaps(const int desired_size);
+  // Returns the column of the current cell when it's in the row and the playlist has focus, otherwise -1.
+  int FocusColumn(const QModelIndex &idx) const;
   void UpdateCachedCurrentRowPixmap(QStyleOptionViewItem option, const QModelIndex &idx);
 
   void set_background_image_type(AppearanceSettings::BackgroundImageType bg) {
@@ -209,6 +221,9 @@ class PlaylistView : public QTreeView {
 
   void RepositionDynamicControls();
 
+  void PlaylistRowsAboutToBeInserted();
+  void PlaylistRowsInserted();
+
   SharedPtr<Player> player_;
   SharedPtr<PlaylistManager> playlist_manager_;
   SharedPtr<CollectionBackend> collection_backend_;
@@ -221,7 +236,6 @@ class PlaylistView : public QTreeView {
   Playlist *playlist_;
   PlaylistHeader *header_;
 
-  qreal device_pixel_ratio_;
   AppearanceSettings::BackgroundImageType background_image_type_;
   QString background_image_filename_;
   AppearanceSettings::BackgroundImagePosition background_image_position_;
@@ -259,7 +273,6 @@ class PlaylistView : public QTreeView {
   bool bars_enabled_;
   bool glow_enabled_;
   bool select_track_;
-  bool auto_sort_;
 
   bool currently_glowing_;
   QBasicTimer glow_timer_;
@@ -282,6 +295,9 @@ class PlaylistView : public QTreeView {
   QPixmap cached_current_row_;
   QRect cached_current_row_rect_;
   int cached_current_row_row_;
+  // The state and the focus column the cached row was drawn with.
+  QStyle::State cached_current_row_state_;
+  int cached_current_row_focus_column_;
 
   QPixmap cached_tree_;
   int drop_indicator_row_;
@@ -290,6 +306,12 @@ class PlaylistView : public QTreeView {
   QByteArray header_state_;
   ColumnAlignmentMap column_alignment_;
   bool rating_locked_;
+
+  QPersistentModelIndex edited_index_;
+  bool committing_edit_;
+  QList<QPersistentModelIndex> edited_selection_;
+
+  bool inserting_playlist_rows_;
 
   Song song_playing_;
 

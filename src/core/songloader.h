@@ -87,7 +87,14 @@ class SongLoader : public QObject {
   // Completely load songs previously loaded with LoadFilenamesBlocking().
   // When finished, the Song objects in songs() contain metadata now. This method is blocking, do not call it from the UI thread.
   void LoadMetadataBlocking();
+  // Only loads the metadata of the first song.
+  void LoadFirstMetadataBlocking();
+  // Completely loads a song which only has the filename, from the collection or the file. This method is blocking, do not call it from the UI thread.
+  void EffectiveSongLoad(Song &song);
   Result LoadAudioCD();
+  // Makes a blocking load in another thread return as soon as possible, the songs are then incomplete and should not be used.
+  // This doesn't need the event loop of the thread of this object, so it also works when exiting.
+  void Stop();
 
   QStringList errors() const;
 
@@ -122,7 +129,6 @@ class SongLoader : public QObject {
   Result LoadLocal(const QString &filename);
   SongList CollectionSongs(const QString &filename) const;
   SongLoader::Result LoadLocalAsync(const QString &filename);
-  void EffectiveSongLoad(Song &song);
   bool IsMediaFile(const QString &filename) const;
   // Loads the tracks of the CUE sheet of the media file to songs, the relative filenames in the CUE sheet are in the directory of the media file.
   // Without the collection lookup, the tracks are not replaced by the tracks in the collection, and the metadata of each media file is only read once.
@@ -178,6 +184,7 @@ class SongLoader : public QObject {
   GstElement *typefind_;
   gulong buffer_probe_cb_id_;
   std::atomic<bool> end_of_stream_;
+  std::atomic<bool> stopped_;
 
   QThreadPool thread_pool_;
   // The errors are added from the thread loading the songs, which can be a concurrent thread, and from the thread of this object.

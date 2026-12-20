@@ -63,6 +63,7 @@
 #include "playlist/playlistitem.h"
 #include "playlist/playlistmanager.h"
 #include "playlist/playlistsequence.h"
+#include "queue/queue.h"
 #include "equalizer/equalizer.h"
 #include "analyzer/analyzercontainer.h"
 
@@ -108,7 +109,9 @@ Player::Player(const SharedPtr<TaskManager> task_manager, const SharedPtr<UrlHan
       volume_increment_(5),
       play_offset_nanosec_(0),
       play_end_sec_(0),
-      playing_start_position_(-1) {
+      playing_start_position_(-1),
+      next_item_change_(EngineBase::TrackChangeType::First),
+      next_item_autoscroll_(Playlist::AutoScroll::Maybe) {
 
   setObjectName(QLatin1String(QObject::metaObject()->className()));
 
@@ -118,6 +121,15 @@ Player::Player(const SharedPtr<TaskManager> task_manager, const SharedPtr<UrlHan
 
   QObject::connect(&*url_handlers, &UrlHandlers::Registered, this, &Player::UrlHandlerRegistered);
   QObject::connect(&*url_handlers, &UrlHandlers::UnRegistered, this, &Player::UrlHandlerUnregistered);
+  QObject::connect(&*playlist_manager, &PlaylistManager::CurrentItemReplaced, this, &Player::CurrentItemReplaced);
+
+}
+
+void Player::CurrentItemReplaced(PlaylistItemPtr old_item, PlaylistItemPtr new_item) {
+
+  if (current_item_ && current_item_ == old_item) {
+    current_item_ = new_item;
+  }
 
 }
 
@@ -219,15 +231,21 @@ void Player::SaveVolume() {
 
 void Player::SavePlaybackStatus() {
 
+  // Playback is resumed with the last played song of the playlist, which is another song when the playlist of the playing song was closed, or the playing song was removed from it.
+  const Playlist *active_playlist = playlist_manager_->active();
+  const int last_played_row = active_playlist->last_played_row();
+  const bool playing_last_played = current_item_ && last_played_row != -1 && active_playlist->item_at(last_played_row)->uuid() == current_item_->uuid();
+
   Settings s;
 
   s.beginGroup(kSettingsGroup);
-  s.setValue(kPlaybackState, static_cast<int>(GetState()));
-  if (GetState() == EngineBase::State::Playing || GetState() == EngineBase::State::Paused) {
-    s.setValue(kPlaybackPlaylist, playlist_manager_->active()->id());
+  if (playing_last_played && (GetState() == EngineBase::State::Playing || GetState() == EngineBase::State::Paused)) {
+    s.setValue(kPlaybackState, static_cast<int>(GetState()));
+    s.setValue(kPlaybackPlaylist, active_playlist->id());
     s.setValue(kPlaybackPosition, engine_->position_nanosec() / kNsecPerSec);
   }
   else {
+    s.setValue(kPlaybackState, static_cast<int>(EngineBase::State::Empty));
     s.setValue(kPlaybackPlaylist, -1);
     s.setValue(kPlaybackPosition, 0);
   }
@@ -494,7 +512,8 @@ void Player::NextItem(const EngineBase::TrackChangeFlags change, const Playlist:
   Playlist *active_playlist = playlist_manager_->active();
 
   // If we received too many errors in auto change, with repeat enabled, we stop
-  if (change & EngineBase::TrackChangeType::Auto) {
+  // The filter can have no matches, so without errors this doesn't apply, and queued tracks are only played once, so these can't loop.
+  if (change & EngineBase::TrackChangeType::Auto && nb_errors_received_ > 0 && active_playlist->queue()->is_empty()) {
     const PlaylistSequence::RepeatMode repeat_mode = active_playlist->RepeatMode();
     if (repeat_mode != PlaylistSequence::RepeatMode::Off) {
       if ((repeat_mode == PlaylistSequence::RepeatMode::Track && nb_errors_received_ >= 3) || (nb_errors_received_ >= playlist_manager_->active()->filter()->rowCount())) {
@@ -515,6 +534,15 @@ void Player::NextItem(const EngineBase::TrackChangeFlags change, const Playlist:
   const bool ignore_repeat_track = change & EngineBase::TrackChangeType::Manual;
 
   int i = active_playlist->next_row(ignore_repeat_track);
+  if (i == -1 && active_playlist->is_generating_dynamic_items()) {
+    // All the upcoming items were removed or played before more items were generated, so it's not the end of the playlist.
+    next_item_playlist_ = active_playlist;
+    next_item_change_ = change;
+    next_item_autoscroll_ = autoscroll;
+    // The items are inserted right after the signal.
+    QObject::connect(active_playlist, &Playlist::DynamicItemsGenerated, this, &Player::DynamicItemsGenerated, static_cast<Qt::ConnectionType>(Qt::QueuedConnection | Qt::UniqueConnection));
+    return;
+  }
   if (i == -1) {
     playlist_manager_->active()->set_current_row(i);
     playlist_manager_->active()->reset_last_played();
@@ -524,6 +552,19 @@ void Player::NextItem(const EngineBase::TrackChangeFlags change, const Playlist:
   }
 
   PlayAt(i, false, 0, change, autoscroll, false, true);
+
+}
+
+void Player::DynamicItemsGenerated() {
+
+  if (!next_item_playlist_) return;
+
+  const bool is_active = next_item_playlist_ == playlist_manager_->active();
+  next_item_playlist_.clear();
+  if (!is_active) return;
+
+  // Stops if there is still no next track, or waits again if more items are generated.
+  NextItem(next_item_change_, next_item_autoscroll_);
 
 }
 
@@ -566,6 +607,10 @@ void Player::PlayPlaylistInternal(const EngineBase::TrackChangeFlags change, con
 }
 
 bool Player::HandleStopAfter(const Playlist::AutoScroll autoscroll) {
+
+  // When stopped there is nothing to stop after, so Next plays the next track.
+  // After an error only the player has no item, and after removing the playing track only the playlist has no current row.
+  if (!current_item_ && playlist_manager_->active()->current_row() == -1) return false;
 
   if (playlist_manager_->active()->stop_after_current()) {
     // Find what the next track would've been, and mark that one as current, so it plays next time the user presses Play.
@@ -744,6 +789,7 @@ void Player::Stop(const bool stop_after) {
   play_requested_ = false;
 
   current_track_loading_url_.clear();
+  next_item_playlist_.clear();
 
   engine_->Stop(stop_after);
   playlist_manager_->active()->set_current_row(-1);
@@ -760,8 +806,8 @@ void Player::StopAfterCurrent() {
 
 bool Player::PreviousWouldRestartTrack() const {
 
-  // Check if it has been over two seconds since previous button was pressed
-  return menu_previousmode_ == BehaviourSettings::PreviousBehaviour::Restart && last_pressed_previous_.isValid() && last_pressed_previous_.secsTo(QDateTime::currentDateTime()) >= 2;
+  // Check if it has been over two seconds since previous button was pressed, without a current track there is nothing to restart.
+  return menu_previousmode_ == BehaviourSettings::PreviousBehaviour::Restart && playlist_manager_->active()->current_row() != -1 && last_pressed_previous_.isValid() && last_pressed_previous_.secsTo(QDateTime::currentDateTime()) >= 2;
 
 }
 
@@ -775,23 +821,22 @@ void Player::PreviousItem(const EngineBase::TrackChangeFlags change) {
   const bool ignore_repeat_track = change & EngineBase::TrackChangeType::Manual;
 
   if (menu_previousmode_ == BehaviourSettings::PreviousBehaviour::Restart) {
-    // Check if it has been over two seconds since previous button was pressed
-    QDateTime now = QDateTime::currentDateTime();
-    if (last_pressed_previous_.isValid() && last_pressed_previous_.secsTo(now) >= 2) {
-      last_pressed_previous_ = now;
+    const bool restart_track = PreviousWouldRestartTrack();
+    last_pressed_previous_ = QDateTime::currentDateTime();
+    if (restart_track) {
       PlayAt(playlist_manager_->active()->current_row(), false, 0, change | EngineBase::TrackChangeType::Restart, Playlist::AutoScroll::Always, false, true);
       return;
     }
-    last_pressed_previous_ = now;
   }
 
   const int i = playlist_manager_->active()->take_previous_row(ignore_repeat_track);
-  playlist_manager_->active()->set_current_row(i, Playlist::AutoScroll::Always, false);
   if (i == -1) {
+    playlist_manager_->active()->set_current_row(i);
     Stop();
     return;
   }
 
+  // PlayAt() sets the current row, in a dynamic playlist this can move the track to another row, so the row can't be used after it's set.
   PlayAt(i, false, 0, change, Playlist::AutoScroll::Always, false);
 
 }
@@ -921,6 +966,7 @@ void Player::PlayAt(const int index, const bool pause, const quint64 offset_nano
   play_offset_nanosec_ = offset_nanosec;
   playing_start_position_ = -1;
   current_track_loading_url_.clear();
+  next_item_playlist_.clear();
 
   // The user chose to play a track, errors of earlier tracks don't count anymore.
   if (change & EngineBase::TrackChangeType::Manual || change & EngineBase::TrackChangeType::First) {

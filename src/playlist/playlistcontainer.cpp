@@ -23,8 +23,10 @@
 
 #include <QApplication>
 #include <QObject>
+#include <QList>
 #include <QWidget>
 #include <QItemSelectionModel>
+#include <QSignalBlocker>
 #include <QSortFilterProxyModel>
 #include <QScrollBar>
 #include <QAction>
@@ -192,6 +194,7 @@ void PlaylistContainer::SetViewModel(Playlist *playlist, const int scroll_positi
     QObject::disconnect(playlist_->filter(), &QSortFilterProxyModel::modelReset, this, &PlaylistContainer::UpdateNoMatchesLabel);
     QObject::disconnect(playlist_->filter(), &QSortFilterProxyModel::rowsInserted, this, &PlaylistContainer::UpdateNoMatchesLabel);
     QObject::disconnect(playlist_->filter(), &QSortFilterProxyModel::rowsRemoved, this, &PlaylistContainer::UpdateNoMatchesLabel);
+    QObject::disconnect(playlist_->filter(), &QSortFilterProxyModel::layoutChanged, this, &PlaylistContainer::UpdateNoMatchesLabel);
   }
   if (playlist_) {
     QObject::disconnect(playlist_, &Playlist::modelReset, this, &PlaylistContainer::UpdateNoMatchesLabel);
@@ -206,19 +209,39 @@ void PlaylistContainer::SetViewModel(Playlist *playlist, const int scroll_positi
   view()->setModel(playlist->filter());
   view()->SetPlaylist(playlist);
   view()->selectionModel()->select(manager_->current_selection(), QItemSelectionModel::ClearAndSelect);
-  if (scroll_position != 0) view()->verticalScrollBar()->setValue(scroll_position);
+  // Setting the playlist makes the last played song current, then the keyboard and editing would use that song instead of the selected song.
+  const QModelIndex view_index = manager_->view_index(manager_->current_id());
+  if (view_index.isValid()) {
+    // The scroll position is restored below, so don't scroll to the index.
+    const bool auto_scroll = view()->hasAutoScroll();
+    view()->setAutoScroll(false);
+    view()->selectionModel()->setCurrentIndex(view_index, QItemSelectionModel::NoUpdate);
+    view()->setAutoScroll(auto_scroll);
+  }
+  if (scroll_position != -1) {
+    // The scroll bar has the range of the previous playlist until the rows are laid out.
+    view()->doItemsLayout();
+    view()->verticalScrollBar()->setValue(scroll_position);
+  }
   playlist->IgnoreSorting(false);
 
   QObject::connect(view()->selectionModel(), &QItemSelectionModel::selectionChanged, this, &PlaylistContainer::SelectionChanged);
   Q_EMIT ViewSelectionModelChanged();
 
-  // Update filter
-  ui_->search_field->setText(playlist->filter()->filter_string());
+  // Show the filter of the playlist.
+  // It's already applied to the playlist, updating it would scroll to the currently playing track.
+  filter_timer_->stop();
+  {
+    const QSignalBlocker blocker(ui_->search_field);
+    ui_->search_field->setText(playlist->filter()->filter_string());
+  }
 
   // Update the no matches label
   QObject::connect(playlist_->filter(), &QSortFilterProxyModel::modelReset, this, &PlaylistContainer::UpdateNoMatchesLabel);
   QObject::connect(playlist_->filter(), &QSortFilterProxyModel::rowsInserted, this, &PlaylistContainer::UpdateNoMatchesLabel);
   QObject::connect(playlist_->filter(), &QSortFilterProxyModel::rowsRemoved, this, &PlaylistContainer::UpdateNoMatchesLabel);
+  // Rows which are not consecutive are removed in a layout change.
+  QObject::connect(playlist_->filter(), &QSortFilterProxyModel::layoutChanged, this, &PlaylistContainer::UpdateNoMatchesLabel);
   QObject::connect(playlist_, &Playlist::modelReset, this, &PlaylistContainer::UpdateNoMatchesLabel);
   QObject::connect(playlist_, &Playlist::rowsInserted, this, &PlaylistContainer::UpdateNoMatchesLabel);
   QObject::connect(playlist_, &Playlist::rowsRemoved, this, &PlaylistContainer::UpdateNoMatchesLabel);
@@ -241,6 +264,10 @@ void PlaylistContainer::SetViewModel(Playlist *playlist, const int scroll_positi
 
   ui_->undo->setDefaultAction(undo_);
   ui_->redo->setDefaultAction(redo_);
+
+  // The shortcuts of the actions on the toolbar buttons don't work when the toolbar is hidden.
+  addAction(undo_);
+  addAction(redo_);
 
   Q_EMIT UndoRedoActionsChanged(undo_, redo_);
 
@@ -275,7 +302,27 @@ void PlaylistContainer::ReloadSettings() {
 
   ui_->toolbar->setVisible(show_toolbar);
 
-  if (!show_toolbar) ui_->search_field->clear();
+  if (!show_toolbar) ClearFilters();
+
+}
+
+void PlaylistContainer::ClearFilters() {
+
+  ui_->search_field->clear();
+  filter_timer_->stop();
+
+  if (!manager_) return;
+
+  // Each playlist has its own filter, which can't be seen or changed without the search field.
+  const QList<Playlist*> playlists = manager_->GetAllPlaylists();
+  for (Playlist *playlist : playlists) {
+    if (playlist->filter()->filter_string().isEmpty()) continue;
+    playlist->filter()->SetFilterString(QString());
+    if (playlist == manager_->current()) {
+      ui_->playlist->JumpToCurrentlyPlayingTrack();
+      UpdateNoMatchesLabel();
+    }
+  }
 
 }
 
@@ -368,10 +415,11 @@ void PlaylistContainer::LoadPlaylist() {
 
 void PlaylistContainer::SavePlaylist(const int id) {
 
-  // Use the tab name as the suggested name, the playlist can be another than the current playlist when it's saved from the tab bar.
-  const QString suggested_name = ui_->tab_bar->tabText(id == -1 ? ui_->tab_bar->currentIndex() : ui_->tab_bar->index_of(id));
+  // The playlist can be another than the current playlist when it's saved from the tab bar.
+  // The text of the tab is not used, since "&" is escaped in it.
+  const int playlist_id = id == -1 ? manager_->current_id() : id;
 
-  manager_->SaveWithUI(id, suggested_name);
+  manager_->SaveWithUI(playlist_id, manager_->GetPlaylistName(playlist_id));
 
 }
 

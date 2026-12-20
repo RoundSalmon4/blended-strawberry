@@ -27,6 +27,8 @@
 #include <QObject>
 #include <QApplication>
 #include <QThread>
+#include <QFuture>
+#include <QPromise>
 #include <QMutex>
 #include <QIODevice>
 #include <QDir>
@@ -38,6 +40,7 @@
 #include <QUrl>
 #include <QUuid>
 #include <QSqlDatabase>
+#include <QSqlError>
 
 #include "includes/shared_ptr.h"
 #include "core/database.h"
@@ -153,11 +156,17 @@ PlaylistBackend::PlaylistList PlaylistBackend::GetPlaylists(const GetPlaylistsFl
     ret << p;
   }
 
+  if (q.lastError().isValid()) {
+    database_->ReportErrors(q);
+  }
+
   return ret;
 
 }
 
-PlaylistBackend::Playlist PlaylistBackend::GetPlaylist(const int id) {
+PlaylistBackend::Playlist PlaylistBackend::GetPlaylist(const int id, bool *success) {
+
+  if (success) *success = false;
 
   QMutexLocker l(database_->Mutex());
   QSqlDatabase db(database_->Connect());
@@ -171,7 +180,15 @@ PlaylistBackend::Playlist PlaylistBackend::GetPlaylist(const int id) {
     return Playlist();
   }
 
-  if (!q.next()) return Playlist();
+  const bool found = q.next();
+  if (q.lastError().isValid()) {
+    database_->ReportErrors(q);
+    return Playlist();
+  }
+
+  if (success) *success = true;
+
+  if (!found) return Playlist();
 
   Playlist p;
   p.id = q.value(0).toInt();
@@ -202,7 +219,7 @@ QString PlaylistBackend::PlaylistItemsQuery() {
 
 }
 
-PlaylistItemPtrList PlaylistBackend::GetPlaylistItems(const int playlist_id) {
+PlaylistItemPtrList PlaylistBackend::GetPlaylistItems(const int playlist_id, bool *success) {
 
   PlaylistItemPtrList playlist_items;
 
@@ -221,9 +238,13 @@ PlaylistItemPtrList PlaylistBackend::GetPlaylistItems(const int playlist_id) {
         playlist_items << NewPlaylistItemFromQuery(SqlRow(q));
       }
     }
-    else {
+    // Reading the rows can also fail, then next() returns false like after the last row.
+    const bool failed = q.lastError().isValid();
+    if (failed) {
       database_->ReportErrors(q);
+      playlist_items.clear();
     }
+    if (success) *success = !failed;
 
   }
 
@@ -237,40 +258,32 @@ PlaylistItemPtrList PlaylistBackend::GetPlaylistItems(const int playlist_id) {
 
 }
 
-SongList PlaylistBackend::GetPlaylistSongs(const int playlist_id) {
+QFuture<SongList> PlaylistBackend::GetPlaylistSongsAsync(const int playlist_id) {
 
-  PlaylistItemPtrList playlist_items;
+  SharedPtr<QPromise<SongList>> promise = make_shared<QPromise<SongList>>();
+  promise->start();
+  const QFuture<SongList> future = promise->future();
+  QMetaObject::invokeMethod(this, [this, promise, playlist_id]() {
+    bool success = false;
+    const SongList songs = GetPlaylistSongs(playlist_id, &success);
+    if (success) promise->addResult(songs);
+    promise->finish();
+  }, Qt::QueuedConnection);
 
-  {
-    QMutexLocker l(database_->Mutex());
-    QSqlDatabase db(database_->Connect());
-    SqlQuery q(db);
-    // Forward iterations only may be faster
-    q.setForwardOnly(true);
-    q.prepare(PlaylistItemsQuery());
-    q.BindValue(u":playlist"_s, playlist_id);
-    // Don't return early on errors, the connection must be closed below.
-    if (q.Exec()) {
-      while (q.next()) {
-        playlist_items << NewPlaylistItemFromQuery(SqlRow(q));
-      }
-    }
-    else {
-      database_->ReportErrors(q);
-    }
+  return future;
 
-  }
+}
 
-  RestoreCueData(playlist_items);
+SongList PlaylistBackend::GetPlaylistSongs(const int playlist_id, bool *success) {
 
-  if (QThread::currentThread() != thread() && QThread::currentThread() != qApp->thread()) {
-    Close();
-  }
+  const PlaylistItemPtrList playlist_items = GetPlaylistItems(playlist_id, success);
 
   SongList songs;
   songs.reserve(playlist_items.count());
-  for (const PlaylistItemPtr &item : std::as_const(playlist_items)) {
-    songs << item->EffectiveMetadata();
+  for (const PlaylistItemPtr &item : playlist_items) {
+    const Song song = item->EffectiveMetadata();
+    if (item->source() == Song::Source::Collection && song.url().isEmpty()) continue;
+    songs << song;
   }
 
   return songs;
@@ -301,23 +314,8 @@ void PlaylistBackend::RestoreCueData(PlaylistItemPtrList &playlist_items) {
 
 }
 
-Song PlaylistBackend::ReloadPlaylistItem(PlaylistItemPtr item) const {
-
-  const Song original_song = item->OriginalMetadata();
-  if (!original_song.url().isLocalFile()) return Song();
-
-  Song result = original_song;
-  const TaggerResult tag_result = tagger_client_->ReadFileBlocking(result.url().toLocalFile(), result);
-  if (!tag_result.success()) {
-    qLog(Error) << "Could not reload file" << result.url() << tag_result.error_string();
-    return Song();
-  }
-
-  return result;
-
-}
-
 // If song had a CUE and the CUE still exists, the metadata from it will be applied here.
+// Otherwise the saved metadata is kept, the tags and the length of the audio file are for the whole file, not for the track.
 
 PlaylistItemPtr PlaylistBackend::RestoreCueData(PlaylistItemPtr item, SharedPtr<NewSongFromQueryState> state) {
 
@@ -331,14 +329,7 @@ PlaylistItemPtr PlaylistBackend::RestoreCueData(PlaylistItemPtr item, SharedPtr<
   if (!song.has_cue()) return item;
 
   QString cue_path = song.cue_path();
-  // If .cue was deleted - reload the song
-  if (!QFile::exists(cue_path)) {
-    const Song reloaded_song = ReloadPlaylistItem(item);
-    if (reloaded_song.is_valid()) {
-      item->SetOriginalMetadata(reloaded_song);
-    }
-    return item;
-  }
+  if (!QFile::exists(cue_path)) return item;
 
   SongList songs;
   {
@@ -373,13 +364,27 @@ PlaylistItemPtr PlaylistBackend::RestoreCueData(PlaylistItemPtr item, SharedPtr<
     }
   }
 
-  // There's no such section in the related .cue -> reload the song
-  const Song reloaded_song = ReloadPlaylistItem(item);
-  if (reloaded_song.is_valid()) {
-    item->SetOriginalMetadata(reloaded_song);
-  }
-
+  // There's no such section in the related .cue
   return item;
+
+}
+
+bool PlaylistBackend::CheckTransactionStarted(const ScopedTransaction &transaction) {
+
+  if (transaction.started()) return true;
+
+  database_->ReportError(tr("Could not save the playlist changes to the database, the transaction could not be started: %1").arg(transaction.error()));
+
+  return false;
+
+}
+
+void PlaylistBackend::CommitTransaction(ScopedTransaction &transaction) {
+
+  // The changes are rolled back when the commit fails, like when the disk is full.
+  if (!transaction.Commit()) {
+    database_->ReportError(tr("Could not save the playlist changes to the database: %1").arg(transaction.error()));
+  }
 
 }
 
@@ -397,6 +402,7 @@ void PlaylistBackend::SavePlaylist(const int playlist_id, const PlaylistItemSave
   qLog(Debug) << "Saving playlist" << playlist_id;
 
   ScopedTransaction transaction(&db);
+  if (!CheckTransactionStarted(transaction)) return;
 
   // The save is queued, the items of a playlist which was removed before it runs are not saved again.
   {
@@ -461,7 +467,7 @@ void PlaylistBackend::SavePlaylist(const int playlist_id, const PlaylistItemSave
     }
   }
 
-  transaction.Commit();
+  CommitTransaction(transaction);
 
 }
 
@@ -479,6 +485,7 @@ void PlaylistBackend::SavePlaylistItems(const int playlist_id, const PlaylistIte
   qLog(Debug) << "Saving" << items.count() << "items in playlist" << playlist_id;
 
   ScopedTransaction transaction(&db);
+  if (!CheckTransactionStarted(transaction)) return;
 
   // The row order of a playlist is its ROWID order, which an update leaves alone, unlike the delete and re-insert SavePlaylist() does.
   // The query is prepared once for all items.
@@ -496,7 +503,7 @@ void PlaylistBackend::SavePlaylistItems(const int playlist_id, const PlaylistIte
     }
   }
 
-  transaction.Commit();
+  CommitTransaction(transaction);
 
 }
 
@@ -583,6 +590,7 @@ void PlaylistBackend::RemovePlaylist(int id) {
   QSqlDatabase db(database_->Connect());
 
   ScopedTransaction transaction(&db);
+  if (!CheckTransactionStarted(transaction)) return;
 
   {
     SqlQuery q(db);
@@ -604,7 +612,7 @@ void PlaylistBackend::RemovePlaylist(int id) {
     }
   }
 
-  transaction.Commit();
+  CommitTransaction(transaction);
 
 }
 
@@ -638,17 +646,21 @@ void PlaylistBackend::FavoritePlaylist(const int id, const bool is_favorite) {
 
 }
 
-void PlaylistBackend::SetPlaylistOrder(const QList<int> &ids) {
+void PlaylistBackend::SetPlaylistOrder(const QList<int> &ids, const QList<int> &closed_ids) {
 
   QMutexLocker l(database_->Mutex());
   QSqlDatabase db(database_->Connect());
   ScopedTransaction transaction(&db);
+  if (!CheckTransactionStarted(transaction)) return;
 
   SqlQuery q(db);
-  q.prepare(u"UPDATE playlists SET ui_order=-1"_s);
-  if (!q.Exec()) {
-    database_->ReportErrors(q);
-    return;
+  q.prepare(u"UPDATE playlists SET ui_order=-1 WHERE ROWID=:id"_s);
+  for (const int id : closed_ids) {
+    q.BindValue(u":id"_s, id);
+    if (!q.Exec()) {
+      database_->ReportErrors(q);
+      return;
+    }
   }
 
   q.prepare(u"UPDATE playlists SET ui_order=:index WHERE ROWID=:id"_s);
@@ -661,7 +673,7 @@ void PlaylistBackend::SetPlaylistOrder(const QList<int> &ids) {
     }
   }
 
-  transaction.Commit();
+  CommitTransaction(transaction);
 
 }
 
@@ -673,6 +685,7 @@ void PlaylistBackend::SetPlaylistUiPath(const int id, const QString &path) {
   q.prepare(u"UPDATE playlists SET ui_path=:path WHERE ROWID=:id"_s);
 
   ScopedTransaction transaction(&db);
+  if (!CheckTransactionStarted(transaction)) return;
 
   q.BindValue(u":path"_s, path);
   q.BindValue(u":id"_s, id);
@@ -681,6 +694,6 @@ void PlaylistBackend::SetPlaylistUiPath(const int id, const QString &path) {
     return;
   }
 
-  transaction.Commit();
+  CommitTransaction(transaction);
 
 }

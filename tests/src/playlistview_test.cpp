@@ -21,15 +21,38 @@
 
 #include "gtest_include.h"
 
+#include <algorithm>
+
+#include <QAbstractItemView>
+#include <QAction>
 #include <QApplication>
+#include <QByteArray>
+#include <QCoreApplication>
+#include <QContextMenuEvent>
+#include <QEvent>
 #include <QHeaderView>
 #include <QModelIndex>
+#include <QPersistentModelIndex>
 #include <QWidget>
 #include <QColor>
 #include <QPalette>
+#include <QObject>
+#include <QPaintEvent>
+#include <QPainter>
+#include <QPixmap>
+#include <QPoint>
+#include <QPointF>
 #include <QImage>
+#include <QList>
+#include <QMap>
 #include <QMetaObject>
+#include <QMimeData>
+#include <QRegion>
+#include <QScrollBar>
+#include <QSignalSpy>
 #include <QString>
+#include <QStyledItemDelegate>
+#include <QStyleOptionViewItem>
 #include <QTest>
 #include <QTimeLine>
 #include <QUrl>
@@ -37,6 +60,7 @@
 #include <QItemSelection>
 #include <QStringList>
 #include <QUndoStack>
+#include <QtEvents>
 
 #include "core/settings.h"
 #include "core/song.h"
@@ -46,6 +70,7 @@
 #include "covermanager/albumcoverloaderresult.h"
 #include "playlist/playlist.h"
 #include "playlist/playlistfilter.h"
+#include "playlist/playlistheader.h"
 #include "playlist/playlistview.h"
 
 using namespace Qt::Literals::StringLiterals;
@@ -97,12 +122,12 @@ class PlaylistViewTest : public ::testing::Test {
     return song;
   }
 
-  static void Play(PlaylistView *view, const Song &song, const QColor &color) {
+  static void Play(PlaylistView *view, const Song &song, const QColor &color, const AlbumCoverLoaderResult::Type type = AlbumCoverLoaderResult::Type::Manual) {
     QImage image(100, 100, QImage::Format_ARGB32);
     image.fill(color);
     AlbumCoverImageResult album_cover;
     album_cover.image = image;
-    const AlbumCoverLoaderResult result(true, AlbumCoverLoaderResult::Type::Manual, album_cover);
+    const AlbumCoverLoaderResult result(type != AlbumCoverLoaderResult::Type::None, type, album_cover);
     QMetaObject::invokeMethod(view, "SongChanged", Qt::DirectConnection, Q_ARG(Song, song));
     QMetaObject::invokeMethod(view, "AlbumCoverLoaded", Qt::DirectConnection, Q_ARG(Song, song), Q_ARG(AlbumCoverLoaderResult, result));
   }
@@ -219,6 +244,42 @@ TEST_F(PlaylistViewTest, CoverChangedAgainBeforePaintKeepsFadingFromShownCover) 
   ASSERT_TRUE(WaitForFade(&view));
   const QColor color = BackgroundColor(&view);
   EXPECT_GT(color.blue(), color.red() + 100) << color.name().toStdString();
+
+}
+
+// The rows selected in the filtered view are removed from the playlist, also when they are not consecutive in the playlist.
+TEST_F(PlaylistViewTest, RemoveSelectedRemovesFilteredRows) {
+
+  Playlist playlist(nullptr, nullptr, nullptr, nullptr, nullptr, 1);
+  SongList songs;
+  for (const QString &album : {u"Keep 1"_s, u"Drop 1"_s, u"Keep 2"_s, u"Drop 2"_s, u"Keep 3"_s, u"Drop 3"_s}) songs << MakeSong(album);
+  playlist.InsertSongs(songs);
+  PlaylistView view;
+  ShowView(&playlist, &view);
+  if (::testing::Test::HasFatalFailure()) return;
+
+  const auto albums = [&playlist]() {
+    QStringList ret;
+    for (int row = 0; row < playlist.rowCount(); ++row) ret << playlist.item_at(row)->EffectiveMetadata().album();
+    return ret;
+  };
+
+  playlist.filter()->SetFilterString(u"Drop"_s);
+  ASSERT_EQ(3, playlist.filter()->rowCount());
+
+  QItemSelection selection;
+  selection.select(playlist.filter()->index(0, 0), playlist.filter()->index(0, 0));
+  selection.select(playlist.filter()->index(2, 0), playlist.filter()->index(2, 0));
+  view.selectionModel()->select(selection, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+  view.RemoveSelected();
+  EXPECT_EQ(QStringList() << u"Keep 1"_s << u"Keep 2"_s << u"Drop 2"_s << u"Keep 3"_s, albums());
+  EXPECT_EQ(1, playlist.filter()->rowCount());
+
+  ASSERT_TRUE(playlist.undo_stack()->canUndo());
+  EXPECT_EQ(u"remove 2 songs"_s, playlist.undo_stack()->undoText());
+  playlist.undo_stack()->undo();
+  EXPECT_EQ(QStringList() << u"Keep 1"_s << u"Drop 1"_s << u"Keep 2"_s << u"Drop 2"_s << u"Keep 3"_s << u"Drop 3"_s, albums());
+  EXPECT_EQ(3, playlist.filter()->rowCount());
 
 }
 
@@ -348,6 +409,59 @@ TEST_F(PlaylistViewTest, TabEndsEditingBeforeRowWhichCantBeEdited) {
 
 }
 
+// Regression test: when the filter was cleared, or an edited song matched the filter again, the view was scrolled like when songs are added at the end.
+TEST_F(PlaylistViewTest, OnlyScrollsToRowsAddedToPlaylist) {
+
+  Playlist playlist(nullptr, nullptr, nullptr, nullptr, nullptr, 1);
+  SongList songs;
+  for (int i = 0; i < 200; ++i) {
+    // The tags of a stream are only changed in the playlist, no file is written.
+    Song song(Song::Source::Stream);
+    song.Init(u"Title"_s, i % 50 == 10 ? u"Match"_s : u"Artist"_s, u"Album"_s, 123);
+    song.set_url(QUrl(u"https://example.com/"_s + QString::number(i)));
+    songs << song;
+  }
+  playlist.InsertSongs(songs);
+  PlaylistView view;
+  ShowView(&playlist, &view);
+  if (::testing::Test::HasFatalFailure()) return;
+  view.scrollToTop();
+
+  playlist.filter()->SetFilterString(u"artist:Match"_s);
+  ASSERT_EQ(4, playlist.filter()->rowCount());
+  playlist.filter()->SetFilterString(QString());
+  ASSERT_EQ(200, playlist.filter()->rowCount());
+  // The view updates the scroll bar from the event loop.
+  ASSERT_TRUE(QTest::qWaitFor([&view]() { return view.verticalScrollBar()->maximum() > 0; }, 5000));
+  EXPECT_EQ(0, view.verticalScrollBar()->value());
+
+  // The playing song is scrolled to right after the filter is cleared, see PlaylistContainer::UpdateFilter().
+  playlist.set_current_row(100);
+  playlist.filter()->SetFilterString(u"artist:Match"_s);
+  ASSERT_EQ(4, playlist.filter()->rowCount());
+  playlist.filter()->SetFilterString(QString());
+  view.JumpToCurrentlyPlayingTrack();
+  EXPECT_TRUE(view.viewport()->rect().contains(view.visualRect(playlist.filter()->index(100, 0)).center()));
+
+  // The last song is shown again after an edit.
+  const QModelIndex last_artist_idx = playlist.index(199, static_cast<int>(Playlist::Column::Artist));
+  ASSERT_TRUE(playlist.setData(last_artist_idx, u"Other"_s, Qt::EditRole));
+  playlist.filter()->SetFilterString(u"artist:Artist"_s);
+  ASSERT_EQ(195, playlist.filter()->rowCount());
+  view.scrollToTop();
+  ASSERT_TRUE(playlist.setData(last_artist_idx, u"Artist"_s, Qt::EditRole));
+  ASSERT_EQ(196, playlist.filter()->rowCount());
+  QCoreApplication::processEvents();
+  EXPECT_EQ(0, view.verticalScrollBar()->value());
+
+  // Songs added at the end are scrolled to, also with a filter.
+  playlist.InsertSongs(SongList() << songs.first());
+  ASSERT_EQ(197, playlist.filter()->rowCount());
+  EXPECT_TRUE(view.viewport()->rect().intersects(view.visualRect(playlist.filter()->index(196, static_cast<int>(Playlist::Column::Title)))));
+  EXPECT_GT(view.verticalScrollBar()->value(), 0);
+
+}
+
 // The ranges of a selection are removed separately, they're undone as one step, but not together with an earlier removal.
 TEST_F(PlaylistViewTest, RemoveSelectedIsOneUndoStep) {
 
@@ -384,5 +498,713 @@ TEST_F(PlaylistViewTest, RemoveSelectedIsOneUndoStep) {
   EXPECT_EQ(u"remove 1 songs"_s, playlist.undo_stack()->undoText());
   playlist.undo_stack()->undo();
   EXPECT_EQ(QStringList() << u"One"_s << u"Two"_s << u"Three"_s << u"Four"_s << u"Five"_s << u"Six"_s, albums());
+
+}
+
+// Regression test: when the edit removed the row from the filtered playlist, the selection had changed when the editing finished, so the value was not set for the other selected songs.
+TEST_F(PlaylistViewTest, EditedSelectionIsKeptWhenEditedRowIsFilteredOut) {
+
+  Playlist playlist(nullptr, nullptr, nullptr, nullptr, nullptr, 1);
+  SongList songs;
+  for (const QString &artist : {u"Other"_s, u"Artist"_s, u"Artist"_s, u"Artist"_s, u"Artist"_s}) {
+    // The tags of a stream are only changed in the playlist, no file is written.
+    Song song(Song::Source::Stream);
+    song.Init(u"Title"_s, artist, u"Album"_s, 123);
+    song.set_url(QUrl(u"https://example.com/"_s + QString::number(songs.count())));
+    songs << song;
+  }
+  playlist.InsertSongs(songs);
+  PlaylistView view;
+  ShowView(&playlist, &view);
+  if (::testing::Test::HasFatalFailure()) return;
+  ShowOnlyTitleArtistAndLength(&view);
+
+  playlist.filter()->SetFilterString(u"artist:Artist"_s);
+  ASSERT_EQ(4, playlist.filter()->rowCount());
+
+  const QModelIndex idx = playlist.filter()->index(1, static_cast<int>(Playlist::Column::Artist));
+  QWidget *editor = Edit(&view, idx);
+  ASSERT_NE(editor, nullptr);
+  QItemSelection selection;
+  selection.select(playlist.filter()->index(0, 0), playlist.filter()->index(2, 0));
+  view.selectionModel()->select(selection, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+  ASSERT_EQ(view.currentIndex(), idx);
+  EXPECT_FALSE(view.is_committing_edit());
+
+  int finished = 0;
+  QList<int> edited_rows;
+  QObject::connect(&playlist, &Playlist::EditingFinished, &view, [&view, &finished, &edited_rows]() {
+    ++finished;
+    EXPECT_TRUE(view.is_committing_edit());
+    const QList<QPersistentModelIndex> edited_selection = view.edited_selection();
+    for (const QPersistentModelIndex &source_index : edited_selection) edited_rows << source_index.row();
+  });
+  QTest::keyClick(editor, Qt::Key_A, Qt::ControlModifier);
+  QTest::keyClicks(editor, u"New"_s);
+  QTest::keyClick(editor, Qt::Key_Return);
+  // The delegate finishes editing with the Return key from the event loop.
+  ASSERT_TRUE(QTest::qWaitFor([&finished]() { return finished > 0; }, 5000));
+
+  EXPECT_EQ(1, finished);
+  EXPECT_EQ(3, playlist.filter()->rowCount());
+  // The rows of the playlist, not of the filter.
+  std::sort(edited_rows.begin(), edited_rows.end());
+  EXPECT_EQ(QList<int>() << 1 << 2 << 3, edited_rows);
+  EXPECT_FALSE(view.is_committing_edit());
+  EXPECT_TRUE(view.edited_selection().isEmpty());
+
+}
+
+// Regression test: when the edit removed the row from the filtered playlist, Tab continued editing in another song, so the next value was written to the wrong song.
+TEST_F(PlaylistViewTest, TabEndsEditingWhenEditedRowIsFilteredOut) {
+
+  Playlist playlist(nullptr, nullptr, nullptr, nullptr, nullptr, 1);
+  SongList songs;
+  for (const QString &title : {u"One"_s, u"Two"_s, u"Three"_s}) {
+    // The tags of a stream are only changed in the playlist, no file is written.
+    Song song(Song::Source::Stream);
+    song.Init(title, u"Artist"_s, u"Album"_s, 123);
+    song.set_url(QUrl(u"https://example.com/"_s + title));
+    songs << song;
+  }
+  playlist.InsertSongs(songs);
+  PlaylistView view;
+  ShowView(&playlist, &view);
+  if (::testing::Test::HasFatalFailure()) return;
+  ShowOnlyTitleArtistAndLength(&view);
+
+  const int artist_column = static_cast<int>(Playlist::Column::Artist);
+  const auto edit_artist = [&view, &playlist](const int row, const QString &artist, const Qt::Key key, const Qt::KeyboardModifiers modifiers) {
+    QWidget *editor = Edit(&view, playlist.filter()->index(row, artist_column));
+    ASSERT_NE(editor, nullptr);
+    QTest::keyClick(editor, Qt::Key_A, Qt::ControlModifier);
+    QTest::keyClicks(editor, artist);
+    QTest::keyClick(editor, key, modifiers);
+  };
+
+  playlist.filter()->SetFilterString(u"artist:Artist"_s);
+  ASSERT_EQ(3, playlist.filter()->rowCount());
+
+  // The row is still shown, editing continues in the next row.
+  edit_artist(0, u"Artist 1"_s, Qt::Key_Tab, Qt::NoModifier);
+  if (::testing::Test::HasFatalFailure()) return;
+  ASSERT_EQ(3, playlist.filter()->rowCount());
+  EXPECT_EQ(view.currentIndex(), playlist.filter()->index(1, static_cast<int>(Playlist::Column::Title)));
+  EXPECT_TRUE(IsEditing(&view));
+
+  // The row is no longer shown.
+  edit_artist(1, u"Other"_s, Qt::Key_Tab, Qt::NoModifier);
+  if (::testing::Test::HasFatalFailure()) return;
+  EXPECT_EQ(u"Other"_s, playlist.item_at(1)->EffectiveMetadata().artist());
+  ASSERT_EQ(2, playlist.filter()->rowCount());
+  EXPECT_FALSE(IsEditing(&view));
+
+  edit_artist(1, u"Other"_s, Qt::Key_Backtab, Qt::ShiftModifier);
+  if (::testing::Test::HasFatalFailure()) return;
+  EXPECT_EQ(u"Other"_s, playlist.item_at(2)->EffectiveMetadata().artist());
+  ASSERT_EQ(1, playlist.filter()->rowCount());
+  EXPECT_FALSE(IsEditing(&view));
+
+  // The remaining song can still be edited.
+  edit_artist(0, u"Artist 2"_s, Qt::Key_Backtab, Qt::ShiftModifier);
+  if (::testing::Test::HasFatalFailure()) return;
+  EXPECT_EQ(u"Artist 2"_s, playlist.item_at(0)->EffectiveMetadata().artist());
+  EXPECT_EQ(view.currentIndex(), playlist.filter()->index(0, static_cast<int>(Playlist::Column::Title)));
+  EXPECT_TRUE(IsEditing(&view));
+
+}
+
+// Regression test: when rows which are not consecutive were removed, the first row became the current row, so the view scrolled to the top, and the keyboard continued from there instead of from the selected row.
+TEST_F(PlaylistViewTest, RemoveSelectedMakesNextRowCurrent) {
+
+  Playlist playlist(nullptr, nullptr, nullptr, nullptr, nullptr, 1);
+  SongList songs;
+  for (int i = 0; i < 200; ++i) songs << MakeSong(QString::number(i));
+  playlist.InsertSongs(songs);
+  PlaylistView view;
+  ShowView(&playlist, &view);
+  if (::testing::Test::HasFatalFailure()) return;
+
+  // Several rows can be selected in the playlist, this is set in playlistcontainer.ui.
+  view.setSelectionMode(QAbstractItemView::ExtendedSelection);
+
+  const int title_column = static_cast<int>(Playlist::Column::Title);
+
+  // Removes the rows, the last row is the current row, like when they were selected with the mouse.
+  const auto remove_rows = [&view](const QList<int> &rows) {
+    view.selectionModel()->clear();
+    for (const int row : rows) {
+      view.selectionModel()->setCurrentIndex(view.model()->index(row, title_column), QItemSelectionModel::Select | QItemSelectionModel::Rows);
+    }
+    view.RemoveSelected();
+  };
+  // The album of the current row, when it's the only selected row, and it's shown.
+  const auto current_album = [&view, &playlist]() {
+    const QModelIndex current = view.currentIndex();
+    const QModelIndexList selected_rows = view.selectionModel()->selectedRows();
+    if (!current.isValid() || selected_rows.count() != 1 || selected_rows.first().row() != current.row()) return QString();
+    if (!view.viewport()->rect().intersects(view.visualRect(current))) return QString();
+    return playlist.item_at(current.row())->EffectiveMetadata().album();
+  };
+
+  // Rows which are not consecutive.
+  remove_rows(QList<int>() << 100 << 110);
+  EXPECT_EQ(u"111"_s, current_album());
+  EXPECT_EQ(title_column, view.currentIndex().column());
+
+  QTest::keyClick(&view, Qt::Key_Down);
+  EXPECT_EQ(u"112"_s, current_album());
+
+  // Consecutive rows.
+  remove_rows(QList<int>() << 50 << 51);
+  EXPECT_EQ(u"52"_s, current_album());
+
+  // The first rows.
+  remove_rows(QList<int>() << 0 << 2);
+  EXPECT_EQ(u"3"_s, current_album());
+  remove_rows(QList<int>() << 0);
+  EXPECT_EQ(u"3"_s, current_album());
+
+  // There is no row after the last row, the new last row is selected.
+  remove_rows(QList<int>() << 10 << playlist.rowCount() - 1);
+  EXPECT_EQ(u"198"_s, current_album());
+
+  // All rows.
+  view.selectAll();
+  view.RemoveSelected();
+  EXPECT_EQ(0, playlist.rowCount());
+  EXPECT_FALSE(view.currentIndex().isValid());
+  EXPECT_FALSE(view.selectionModel()->hasSelection());
+
+}
+
+namespace {
+
+// Showing the header menu sends a leave event, which uses the rating delegate, and that is only created by Init().
+class TestPlaylistView : public PlaylistView {
+ protected:
+  void leaveEvent(QEvent *event) override { Q_UNUSED(event) }
+};
+
+}  // namespace
+
+// Regression test: a column hidden with "Hide" in the header menu was shown again when switching to another playlist, when the columns were not stretched.
+TEST_F(PlaylistViewTest, ColumnHiddenFromMenuStaysHiddenInOtherPlaylist) {
+
+  Playlist first_playlist(nullptr, nullptr, nullptr, nullptr, nullptr, 1);
+  Playlist second_playlist(nullptr, nullptr, nullptr, nullptr, nullptr, 2);
+  TestPlaylistView view;
+  ShowView(&first_playlist, &view);
+  if (::testing::Test::HasFatalFailure()) return;
+
+  PlaylistHeader *header = view.findChild<PlaylistHeader*>();
+  ASSERT_NE(nullptr, header);
+  const int title_column = static_cast<int>(Playlist::Column::Title);
+  const int artist_column = static_cast<int>(Playlist::Column::Artist);
+  const int length_column = static_cast<int>(Playlist::Column::Length);
+  header->SetStretchEnabled(false);
+  ShowOnlyTitleArtistAndLength(&view);
+  for (const int column : {title_column, artist_column, length_column}) {
+    header->resizeSection(column, 90);
+  }
+
+  const auto hide_from_menu = [header](const int column) {
+    const QPoint position(header->sectionViewportPosition(column) + header->sectionSize(column) / 2, 1);
+    QContextMenuEvent event(QContextMenuEvent::Mouse, position, position);
+    header->contextMenuEvent(&event);
+    if (QWidget *menu = QApplication::activePopupWidget()) menu->close();
+    QMetaObject::invokeMethod(header, "HideCurrent", Qt::DirectConnection);
+  };
+  const auto switch_playlist = [&view](Playlist *playlist) {
+    view.setModel(playlist->filter());
+    view.SetPlaylist(playlist);
+  };
+
+  hide_from_menu(artist_column);
+  ASSERT_TRUE(header->isSectionHidden(artist_column));
+  switch_playlist(&second_playlist);
+  EXPECT_TRUE(header->isSectionHidden(artist_column));
+  EXPECT_FALSE(header->isSectionHidden(title_column));
+  EXPECT_FALSE(header->isSectionHidden(length_column));
+
+  // The last visible column can't be hidden.
+  hide_from_menu(length_column);
+  hide_from_menu(title_column);
+  switch_playlist(&first_playlist);
+  EXPECT_TRUE(header->isSectionHidden(length_column));
+  EXPECT_FALSE(header->isSectionHidden(title_column));
+
+}
+
+// Regression test: without moodbar support, the mood column was missing in the header menu, instead of the moodbar column, which is always empty then.
+TEST_F(PlaylistViewTest, HeaderMenuHasMoodColumn) {
+
+  Playlist playlist(nullptr, nullptr, nullptr, nullptr, nullptr, 1);
+  TestPlaylistView view;
+  ShowView(&playlist, &view);
+  if (::testing::Test::HasFatalFailure()) return;
+
+  PlaylistHeader *header = view.findChild<PlaylistHeader*>();
+  ASSERT_NE(nullptr, header);
+  QContextMenuEvent event(QContextMenuEvent::Mouse, QPoint(1, 1), QPoint(1, 1));
+  header->contextMenuEvent(&event);
+  QWidget *menu = QApplication::activePopupWidget();
+  ASSERT_NE(nullptr, menu);
+  QStringList titles;
+  const QList<QAction*> actions = menu->actions();
+  for (const QAction *action : actions) titles << action->text();
+  menu->close();
+
+  EXPECT_TRUE(titles.contains(Playlist::column_name(Playlist::Column::Title)));
+  EXPECT_TRUE(titles.contains(Playlist::column_name(Playlist::Column::Mood)));
+#ifdef HAVE_MOODBAR
+  EXPECT_TRUE(titles.contains(Playlist::column_name(Playlist::Column::Moodbar)));
+#else
+  EXPECT_FALSE(titles.contains(Playlist::column_name(Playlist::Column::Moodbar)));
+#endif
+
+}
+
+// Regression test: the header was included in the visible area, so the playlist was not scrolled to the playing track when it was just below the last visible row.
+TEST_F(PlaylistViewTest, JumpToCurrentlyPlayingTrackShowsRowBelowLastVisibleRow) {
+
+  Playlist playlist(nullptr, nullptr, nullptr, nullptr, nullptr, 1);
+  SongList songs;
+  for (int i = 0; i < 200; ++i) songs << MakeSong(QString::number(i));
+  playlist.InsertSongs(songs);
+  TestPlaylistView view;
+  ShowView(&playlist, &view);
+  if (::testing::Test::HasFatalFailure()) return;
+  view.setHeaderHidden(false);
+  QCoreApplication::processEvents();
+
+  const auto row_rect = [&view](const int row) { return view.visualRect(view.model()->index(row, 0)); };
+  const auto row_is_shown = [&view, row_rect](const int row) { return view.viewport()->rect().contains(row_rect(row)); };
+
+  ASSERT_EQ(0, view.verticalScrollBar()->value());
+  ASSERT_TRUE(row_is_shown(0));
+  int row = 0;
+  while (row < playlist.rowCount() && row_is_shown(row)) ++row;
+  ASSERT_LT(row, playlist.rowCount());
+  // The row is not fully shown, but it would be if the header was part of the visible area.
+  ASSERT_GT(row_rect(row).bottom(), view.viewport()->rect().bottom());
+  ASSERT_TRUE(view.rect().contains(row_rect(row)));
+
+  // A row which is shown is not scrolled to.
+  playlist.set_current_row(row - 1, Playlist::AutoScroll::Never);
+  view.JumpToCurrentlyPlayingTrack();
+  EXPECT_EQ(0, view.verticalScrollBar()->value());
+
+  playlist.set_current_row(row, Playlist::AutoScroll::Never);
+  ASSERT_EQ(0, view.verticalScrollBar()->value());
+  view.JumpToCurrentlyPlayingTrack();
+  EXPECT_GT(view.verticalScrollBar()->value(), 0);
+  EXPECT_TRUE(row_is_shown(row));
+
+}
+
+namespace {
+
+// Collects the region painted in a widget.
+class PaintedRegion : public QObject {
+ public:
+  bool eventFilter(QObject *object, QEvent *event) override {
+    if (event->type() == QEvent::Paint) region += static_cast<QPaintEvent*>(event)->region();
+    return QObject::eventFilter(object, event);
+  }
+
+  QRegion region;
+};
+
+}  // namespace
+
+// Regression test: the rows were not repainted when the alignment of a column was changed, and the playing row was still drawn with the old alignment, since it's cached.
+TEST_F(PlaylistViewTest, ColumnAlignmentChangeRepaintsRows) {
+
+  {
+    Settings s;
+    s.beginGroup(PlaylistSettings::kSettingsGroup);
+    s.setValue(PlaylistSettings::kShowBars, true);
+    s.setValue(PlaylistSettings::kGlowEffect, false);
+    s.endGroup();
+  }
+
+  Playlist playlist(nullptr, nullptr, nullptr, nullptr, nullptr, 1);
+  playlist.InsertSongs(SongList() << MakeSong(u"First"_s) << MakeSong(u"Second"_s));
+  playlist.set_current_row(0);
+  PlaylistView view;
+  // PlaylistManager connects this for each playlist.
+  QObject::connect(&view, &PlaylistView::ColumnAlignmentChanged, &playlist, &Playlist::SetColumnAlignment);
+  ShowView(&playlist, &view);
+  if (::testing::Test::HasFatalFailure()) return;
+
+  const int title_column = static_cast<int>(Playlist::Column::Title);
+  for (int column = 0; column < view.header()->count(); ++column) {
+    view.header()->setSectionHidden(column, column != title_column);
+  }
+  view.setFocusPolicy(Qt::NoFocus);
+  view.selectionModel()->clear();
+
+  const auto row_rect = [&view](const int row) { return view.visualRect(view.model()->index(row, title_column)); };
+  const auto row_image = [&view, row_rect](const int row) { return view.viewport()->grab(row_rect(row)).toImage(); };
+  // Grabbing only a row doesn't update the cached row, so paint everything first.
+  const auto paint_all = [&view]() { return view.viewport()->grab(); };
+
+  paint_all();
+  const QImage playing_row_image = row_image(0);
+  const QImage other_row_image = row_image(1);
+  ASSERT_EQ(playing_row_image, row_image(0));
+  ASSERT_EQ(other_row_image, row_image(1));
+
+  // Let pending paints finish, nothing is painted without a change.
+  PaintedRegion painted;
+  view.viewport()->installEventFilter(&painted);
+  ASSERT_TRUE(QTest::qWaitFor([&painted]() {
+    painted.region = QRegion();
+    QCoreApplication::processEvents();
+    return painted.region.isEmpty();
+  }, 2000));
+
+  view.SetColumnAlignment(title_column, Qt::AlignRight | Qt::AlignVCenter);
+  EXPECT_TRUE(QTest::qWaitFor([&painted, row_rect]() { return painted.region.contains(row_rect(0).center()) && painted.region.contains(row_rect(1).center()); }, 2000));
+
+  paint_all();
+  EXPECT_NE(other_row_image, row_image(1));
+  EXPECT_NE(playing_row_image, row_image(0));
+
+}
+
+// Regression test: when the glow effect was disabled in the settings while playing, and then enabled again, the playing row didn't glow until the playback was started again.
+TEST_F(PlaylistViewTest, GlowStartsAgainWhenEnabled) {
+
+  const auto set_glow_enabled = [](const bool enabled) {
+    Settings s;
+    s.beginGroup(PlaylistSettings::kSettingsGroup);
+    s.setValue(PlaylistSettings::kShowBars, true);
+    s.setValue(PlaylistSettings::kGlowEffect, enabled);
+    s.endGroup();
+  };
+
+  set_glow_enabled(true);
+  Playlist playlist(nullptr, nullptr, nullptr, nullptr, nullptr, 1);
+  playlist.InsertSongs(SongList() << MakeSong(u"Album"_s));
+  playlist.set_current_row(0);
+  PlaylistView view;
+  ShowView(&playlist, &view);
+  if (::testing::Test::HasFatalFailure()) return;
+
+  PaintedRegion painted;
+  view.viewport()->installEventFilter(&painted);
+  // The playing row is painted for each step of the glow, about 60 ms apart.
+  const auto is_glowing = [&view, &painted]() {
+    // Paints from the changes before are not from the glow.
+    QTest::qWait(100);
+    painted.region = QRegion();
+    const QPoint position = view.visualRect(view.model()->index(0, 0)).center();
+    return QTest::qWaitFor([&painted, position]() { return painted.region.contains(position); }, 400);
+  };
+
+  EXPECT_FALSE(is_glowing());
+  ASSERT_TRUE(QMetaObject::invokeMethod(&view, "StartGlowing", Qt::DirectConnection));
+  EXPECT_TRUE(is_glowing());
+
+  set_glow_enabled(false);
+  view.ReloadSettings();
+  EXPECT_FALSE(is_glowing());
+
+  set_glow_enabled(true);
+  view.ReloadSettings();
+  EXPECT_TRUE(is_glowing());
+
+  // Paused while the glow is disabled.
+  set_glow_enabled(false);
+  view.ReloadSettings();
+  ASSERT_TRUE(QMetaObject::invokeMethod(&view, "StopGlowing", Qt::DirectConnection));
+  set_glow_enabled(true);
+  view.ReloadSettings();
+  EXPECT_FALSE(is_glowing());
+
+}
+
+// Regression test: when the background was changed to the album cover in the settings while playing a song without a cover, the default cover was used as the background.
+TEST_F(PlaylistViewTest, DefaultCoverIsNotUsedAsBackground) {
+
+  const auto set_background_type = [](PlaylistView *view, const AppearanceSettings::BackgroundImageType background_image_type) {
+    Settings s;
+    s.beginGroup(AppearanceSettings::kSettingsGroup);
+    s.setValue(AppearanceSettings::kBackgroundImageType, static_cast<int>(background_image_type));
+    s.endGroup();
+    view->ReloadSettings();
+  };
+
+  Playlist playlist(nullptr, nullptr, nullptr, nullptr, nullptr, 1);
+  PlaylistView view;
+  ShowView(&playlist, &view);
+  if (::testing::Test::HasFatalFailure()) return;
+
+  // The image is the default cover when the song has no cover, or when the cover is unset.
+  for (const AlbumCoverLoaderResult::Type type : {AlbumCoverLoaderResult::Type::None, AlbumCoverLoaderResult::Type::Unset}) {
+    SCOPED_TRACE(static_cast<int>(type));
+
+    set_background_type(&view, AppearanceSettings::BackgroundImageType::None);
+    Play(&view, MakeSong(u"No cover"_s), Qt::red, type);
+    set_background_type(&view, AppearanceSettings::BackgroundImageType::Album);
+    ASSERT_TRUE(WaitForFade(&view));
+    EXPECT_FALSE(IsRed(BackgroundColor(&view))) << BackgroundColor(&view).name().toStdString();
+
+    // A cover is used as the background, also when it was loaded before the background was changed.
+    set_background_type(&view, AppearanceSettings::BackgroundImageType::None);
+    Play(&view, MakeSong(u"Cover"_s), Qt::green);
+    set_background_type(&view, AppearanceSettings::BackgroundImageType::Album);
+    ASSERT_TRUE(WaitForFade(&view));
+    EXPECT_TRUE(IsGreen(BackgroundColor(&view))) << BackgroundColor(&view).name().toStdString();
+
+    // The cover is removed from the background when the next song has no cover.
+    Play(&view, MakeSong(u"No cover"_s), Qt::red, type);
+    ASSERT_TRUE(WaitForFade(&view));
+    EXPECT_FALSE(IsGreen(BackgroundColor(&view))) << BackgroundColor(&view).name().toStdString();
+    EXPECT_FALSE(IsRed(BackgroundColor(&view))) << BackgroundColor(&view).name().toStdString();
+  }
+
+}
+
+// Regression test: each time another playlist was shown, the selection models of the previous playlist were kept, and updated with every change to their playlist, until the playlist was closed.
+TEST_F(PlaylistViewTest, SwitchingPlaylistDeletesOldSelectionModels) {
+
+  Playlist first_playlist(nullptr, nullptr, nullptr, nullptr, nullptr, 1);
+  Playlist second_playlist(nullptr, nullptr, nullptr, nullptr, nullptr, 2);
+  for (Playlist *playlist : {&first_playlist, &second_playlist}) {
+    playlist->InsertItems(PlaylistItemPtrList() << PlaylistItem::NewFromSong(MakeSong(u"A"_s)) << PlaylistItem::NewFromSong(MakeSong(u"B"_s)));
+  }
+  PlaylistView view;
+  ShowView(&first_playlist, &view);
+  if (::testing::Test::HasFatalFailure()) return;
+
+  for (int i = 0; i < 3; ++i) {
+    for (Playlist *playlist : {&second_playlist, &first_playlist}) {
+      view.setModel(playlist->filter());
+      view.SetPlaylist(playlist);
+      QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+
+      EXPECT_EQ(QList<QItemSelectionModel*>() << view.selectionModel(), view.findChildren<QItemSelectionModel*>());
+      EXPECT_EQ(view.selectionModel(), view.header()->selectionModel());
+      EXPECT_EQ(playlist->filter(), view.selectionModel()->model());
+
+      // Setting the same model again keeps the selection model.
+      view.setModel(playlist->filter());
+      QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+      view.selectionModel()->select(playlist->filter()->index(1, 0), QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+      ASSERT_EQ(1, view.selectionModel()->selectedRows().count());
+      EXPECT_EQ(1, view.selectionModel()->selectedRows().constFirst().row());
+    }
+  }
+
+}
+
+// Regression test: after something which can't be dropped was dragged over the playlist, mouse moves were ignored with Qt before 6.7, which doesn't send a leave event then.
+TEST_F(PlaylistViewTest, MouseMovesWorkAfterRejectedDrag) {
+
+  // The rating delegate is only created by Init(), it's not used when the rating is locked.
+  {
+    Settings s;
+    s.beginGroup(PlaylistSettings::kSettingsGroup);
+    s.setValue(PlaylistSettings::kRatingLocked, true);
+    s.endGroup();
+  }
+  Playlist playlist(nullptr, nullptr, nullptr, nullptr, nullptr, 1);
+  playlist.InsertSongs(SongList() << MakeSong(u"A"_s) << MakeSong(u"B"_s));
+  PlaylistView view;
+  ShowView(&playlist, &view);
+  if (::testing::Test::HasFatalFailure()) return;
+  view.setDragDropMode(QAbstractItemView::DragDrop);
+
+  const auto position = [&view](const int row) { return view.visualRect(view.model()->index(row, 0)).center(); };
+  const auto move_mouse = [&view, &position](const int row) {
+    const QPointF pos = position(row);
+    QMouseEvent event(QEvent::MouseMove, pos, view.viewport()->mapToGlobal(pos), Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(view.viewport(), &event);
+  };
+  const auto drag_enter = [&view, &position](const QMimeData *mimedata) {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 12, 0)
+    const QPointF pos = position(0);
+#else
+    const QPoint pos = position(0);
+#endif
+    QDragEnterEvent event(pos, Qt::CopyAction, mimedata, Qt::LeftButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(view.viewport(), &event);
+    return event.isAccepted();
+  };
+  QSignalSpy spy_entered(&view, &QAbstractItemView::entered);
+
+  move_mouse(0);
+  ASSERT_EQ(1, spy_entered.count());
+
+  // No leave event is sent after the rejected drag.
+  QMimeData rejected_mimedata;
+  rejected_mimedata.setData(u"application/x-unknown"_s, QByteArray("0"));
+  ASSERT_FALSE(drag_enter(&rejected_mimedata));
+  move_mouse(1);
+  EXPECT_EQ(2, spy_entered.count());
+
+  // Mouse moves are still ignored during a drag which can be dropped.
+  QMimeData accepted_mimedata;
+  accepted_mimedata.setUrls(QList<QUrl>() << QUrl(u"https://example.com/song"_s));
+  spy_entered.clear();
+  ASSERT_TRUE(drag_enter(&accepted_mimedata));
+  move_mouse(0);
+  move_mouse(0);
+  EXPECT_EQ(0, spy_entered.count());
+  QDragLeaveEvent drag_leave_event;
+  QCoreApplication::sendEvent(view.viewport(), &drag_leave_event);
+  move_mouse(0);
+  EXPECT_EQ(1, spy_entered.count());
+
+}
+
+namespace {
+
+// A view which can be moved to a screen with another device pixel ratio.
+class ScaledPlaylistView : public PlaylistView {
+ public:
+  int device_pixel_ratio = 1;
+
+ protected:
+  int metric(const PaintDeviceMetric metric) const override {
+    if (metric == PdmDevicePixelRatio) return device_pixel_ratio;
+    if (metric == PdmDevicePixelRatioScaled) return static_cast<int>(device_pixel_ratio * devicePixelRatioFScale());
+    return PlaylistView::metric(metric);
+  }
+};
+
+// Remembers the device pixel ratio of the pixmap each row was last painted on, the rows are also painted directly on the view.
+class DevicePixelRatioDelegate : public QStyledItemDelegate {
+ public:
+  using QStyledItemDelegate::QStyledItemDelegate;
+  void paint(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &idx) const override {
+    if (const QPixmap *pixmap = dynamic_cast<const QPixmap*>(painter->device())) device_pixel_ratios[idx.row()] = pixmap->devicePixelRatio();
+    QStyledItemDelegate::paint(painter, option, idx);
+  }
+
+  mutable QMap<int, qreal> device_pixel_ratios;
+};
+
+}  // namespace
+
+// Regression test: the device pixel ratio was only read when the view was created, so the playing row, and all rows while dragging, were blurry after moving the window to a screen with another scale.
+TEST_F(PlaylistViewTest, CachedRowsUseCurrentDevicePixelRatio) {
+
+  {
+    Settings s;
+    s.beginGroup(PlaylistSettings::kSettingsGroup);
+    s.setValue(PlaylistSettings::kShowBars, true);
+    s.setValue(PlaylistSettings::kGlowEffect, false);
+    s.endGroup();
+  }
+  Playlist playlist(nullptr, nullptr, nullptr, nullptr, nullptr, 1);
+  playlist.InsertSongs(SongList() << MakeSong(u"A"_s) << MakeSong(u"B"_s));
+  playlist.set_current_row(0);
+  ScaledPlaylistView view;
+  DevicePixelRatioDelegate delegate;
+  view.setItemDelegate(&delegate);
+  ShowView(&playlist, &view);
+  if (::testing::Test::HasFatalFailure()) return;
+  view.setDragDropMode(QAbstractItemView::DragDrop);
+
+  const auto painted_device_pixel_ratio = [&view, &delegate](const int row) {
+    delegate.device_pixel_ratios.clear();
+    view.viewport()->grab();
+    // 0 when the row was not painted on a pixmap again.
+    return delegate.device_pixel_ratios.value(row, 0);
+  };
+
+  // Only the playing row is cached.
+  for (const int device_pixel_ratio : {2, 1, 2}) {
+    SCOPED_TRACE(device_pixel_ratio);
+    view.device_pixel_ratio = device_pixel_ratio;
+    EXPECT_EQ(device_pixel_ratio, painted_device_pixel_ratio(0));
+    EXPECT_EQ(0, painted_device_pixel_ratio(0));
+  }
+
+  // All rows are cached while dragging.
+#if QT_VERSION >= QT_VERSION_CHECK(6, 12, 0)
+  const QPointF pos = view.visualRect(view.model()->index(1, 0)).center();
+#else
+  const QPoint pos = view.visualRect(view.model()->index(1, 0)).center();
+#endif
+  QMimeData mimedata;
+  mimedata.setUrls(QList<QUrl>() << QUrl(u"https://example.com/song"_s));
+  QDragEnterEvent drag_enter_event(pos, Qt::CopyAction, &mimedata, Qt::LeftButton, Qt::NoModifier);
+  QCoreApplication::sendEvent(view.viewport(), &drag_enter_event);
+  ASSERT_TRUE(drag_enter_event.isAccepted());
+  QDragMoveEvent drag_move_event(pos, Qt::CopyAction, &mimedata, Qt::LeftButton, Qt::NoModifier);
+  QCoreApplication::sendEvent(view.viewport(), &drag_move_event);
+  for (const int device_pixel_ratio : {2, 1, 2}) {
+    SCOPED_TRACE(device_pixel_ratio);
+    view.device_pixel_ratio = device_pixel_ratio;
+    EXPECT_EQ(device_pixel_ratio, painted_device_pixel_ratio(1));
+    EXPECT_EQ(0, painted_device_pixel_ratio(1));
+  }
+  QDragLeaveEvent drag_leave_event;
+  QCoreApplication::sendEvent(view.viewport(), &drag_leave_event);
+
+}
+
+// Regression test: the cached playing row was not drawn again when the focus changed, so the focus rectangle was missing, or still shown when another row or widget had focus.
+TEST_F(PlaylistViewTest, CachedRowIsUpdatedWhenFocusChanges) {
+
+  {
+    Settings s;
+    s.beginGroup(PlaylistSettings::kSettingsGroup);
+    s.setValue(PlaylistSettings::kShowBars, true);
+    s.setValue(PlaylistSettings::kGlowEffect, false);
+    s.endGroup();
+  }
+  Playlist playlist(nullptr, nullptr, nullptr, nullptr, nullptr, 1);
+  playlist.InsertSongs(SongList() << MakeSong(u"A"_s) << MakeSong(u"B"_s));
+  playlist.set_current_row(0);
+  QWidget window;
+  PlaylistView *view = new PlaylistView(&window);
+  QWidget *other_widget = new QWidget(&window);
+  other_widget->setFocusPolicy(Qt::StrongFocus);
+  DevicePixelRatioDelegate delegate;
+  view->setItemDelegate(&delegate);
+  view->setModel(playlist.filter());
+  view->SetPlaylist(&playlist);
+  view->setHeaderHidden(true);
+  view->ReloadSettings();
+  view->resize(300, 300);
+  window.resize(400, 400);
+  window.show();
+  window.activateWindow();
+  ASSERT_TRUE(QTest::qWaitForWindowActive(&window));
+
+  const auto is_drawn_again = [view, &delegate]() {
+    delegate.device_pixel_ratios.clear();
+    view->viewport()->grab();
+    return delegate.device_pixel_ratios.contains(0);
+  };
+
+  other_widget->setFocus();
+  view->selectionModel()->setCurrentIndex(view->model()->index(0, 0), QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+  ASSERT_FALSE(view->hasFocus());
+  is_drawn_again();
+  EXPECT_FALSE(is_drawn_again());
+
+  // The playing row is the current row.
+  view->setFocus();
+  ASSERT_TRUE(view->hasFocus());
+  EXPECT_TRUE(is_drawn_again());
+  EXPECT_FALSE(is_drawn_again());
+
+  // Another row gets the focus.
+  view->selectionModel()->setCurrentIndex(view->model()->index(1, 0), QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+  EXPECT_TRUE(is_drawn_again());
+  EXPECT_FALSE(is_drawn_again());
+
+  // All rows are drawn as inactive when the playlist loses the focus.
+  other_widget->setFocus();
+  ASSERT_FALSE(view->hasFocus());
+  EXPECT_TRUE(is_drawn_again());
+  EXPECT_FALSE(is_drawn_again());
 
 }
