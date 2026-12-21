@@ -24,6 +24,8 @@
 
 #include "config.h"
 
+#include <optional>
+
 #include <QtGlobal>
 #include <QObject>
 #include <QAbstractItemModel>
@@ -89,6 +91,7 @@ class Playlist : public QAbstractListModel {
   friend class PlaylistUndoCommandRemoveItems;
   friend class PlaylistUndoCommandMoveItems;
   friend class PlaylistUndoCommandReOrderItems;
+  friend class PlaylistUndoCommandShuffleItems;
   friend class PlaylistUndoCommandSortItems;
   friend class PlaylistTest;
 
@@ -200,6 +203,7 @@ class Playlist : public QAbstractListModel {
   bool is_closed() const { return closed_; }
   void set_closed(const bool closed) { closed_ = closed; }
   bool has_pending_save() const;
+  bool has_pending_inserts() const { return pending_inserts_ > 0; }
   // Incremented every time saving is queued to the playlist backend.
   quint64 save_generation() const { return save_generation_; }
   void set_favorite(const bool favorite) { favorite_ = favorite; }
@@ -215,6 +219,7 @@ class Playlist : public QAbstractListModel {
   QModelIndex current_index() const;
 
   bool stop_after_current() const;
+  bool stop_after_playing_song() const;
   bool is_dynamic() const { return static_cast<bool>(dynamic_playlist_); }
   bool is_sorted() const { return is_sorted_; }
   Column sort_column() const { return sort_column_; }
@@ -280,9 +285,13 @@ class Playlist : public QAbstractListModel {
   void set_scrobbled(const bool state) { scrobbled_ = state; }
   qint64 scrobble_point_nanosec() const { return scrobble_point_; }
   void UpdateScrobblePoint(const qint64 seek_point_nanosec = 0);
+  void UpdateScrobblePoint(const qint64 seek_point_nanosec, const qint64 length_nanosec);
+  void SetScrobbleState(const bool scrobbled, const qint64 scrobble_point_nanosec);
 
   // Changing the playlist
   void InsertItems(const PlaylistItemPtrList &itemsIn, const int pos = -1, const bool play_now = false, const bool enqueue = false, const bool enqueue_next = false);
+  // Inserts copies of items which can already be in a playlist, so they are not shared, and loads the tags which were not loaded yet.
+  void InsertItemCopies(const PlaylistItemPtrList &items, const int pos = -1, const bool play_now = false, const bool enqueue = false, const bool enqueue_next = false);
   void InsertCollectionItems(const SongList &songs, const int pos = -1, const bool play_now = false, const bool enqueue = false, const bool enqueue_next = false, const bool signal = false);
   void InsertSongs(const SongList &songs, const int pos = -1, const bool play_now = false, const bool enqueue = false, const bool enqueue_next = false, const bool signal = false);
   QList<QUuid> InsertSongsOrCollectionItems(const SongList &songs, const QString &playlist_name = QString(), const int pos = -1, const bool play_now = false, const bool enqueue = false, const bool enqueue_next = false, const bool signal = false);
@@ -303,6 +312,7 @@ class Playlist : public QAbstractListModel {
   void RemoveDeletedSongs();
 
   void StopAfter(const int row);
+  void SetStopAfterPlayingSong(const bool stop_after);
   void ReloadItems(const QList<int> &rows);
   void InformOfCurrentSongChange(const bool minor);
 
@@ -390,6 +400,7 @@ class Playlist : public QAbstractListModel {
 
  Q_SIGNALS:
   void PendingInsertsCancelled();
+  void PendingInsertsFinished();
   // Emitted when items were generated for the dynamic playlist, before they are inserted, or when generating them was cancelled.
   void DynamicItemsGenerated();
   void RestoreFinished();
@@ -419,6 +430,9 @@ class Playlist : public QAbstractListModel {
   void PlaylistItemMetadataChanged(const int playlist_id, const QUuid track_id);
 
   void Rename(const int id, const QString &name);
+
+  // Emitted instead of inserting a dynamic smart playlist in a normal playlist with songs, it should be inserted in a new playlist.
+  void NewDynamicPlaylistRequested(const QString &name, PlaylistGeneratorPtr generator, const bool play_now, const bool enqueue, const bool enqueue_next);
 
  private:
   bool InsertMimeData(const QMimeData *data, const Qt::DropAction action, const int row, const bool new_playlist);
@@ -468,6 +482,7 @@ class Playlist : public QAbstractListModel {
   void ReOrderWithoutUndo(const PlaylistItemPtrList &new_items);
   // Used by the sort undo command.
   void SetSortState(const bool is_sorted, const Column sort_column, const Qt::SortOrder sort_order);
+  void DropPendingSort();
 
   // Returns the rows of the item in ascending order, using item_rows_.
   QList<int> ItemRows(const PlaylistItem *item) const;
@@ -479,6 +494,7 @@ class Playlist : public QAbstractListModel {
   void TurnOnDynamicPlaylist(PlaylistGeneratorPtr gen);
   void ResetDynamicItemsPending();
   PlaylistGeneratorInserter *NewDynamicInserter(const int count);
+  void AddPendingInsert(QObject *inserter);
   void InsertDynamicItems(const int count);
   // Fills the future of a dynamic playlist again when all the items left to play were removed.
   void FillDynamicFutureAfterRemoval(const int old_future_length);
@@ -557,6 +573,7 @@ class Playlist : public QAbstractListModel {
   // The item which was set as the current item to play next time when playback stopped after the item before it.
   QPersistentModelIndex stopped_before_item_index_;
   QPersistentModelIndex stop_after_;
+  bool stop_after_playing_song_;
   bool current_is_paused_;
   int current_virtual_index_;
 
@@ -591,6 +608,13 @@ class Playlist : public QAbstractListModel {
   // A song was played, or the last played song was reset, before the saved items were restored, it's newer than the saved last played song.
   bool last_played_changed_before_restored_;
 
+  // The sort to do when the saved items are restored, the column is -1 to stop treating the playlist as sorted.
+  struct PendingSort {
+    int column;
+    Qt::SortOrder order;
+  };
+  std::optional<PendingSort> pending_sort_;
+
   // The collection songs changed while restoring, by ID.
   QHash<int, Song> songs_changed_while_restoring_;
 
@@ -603,6 +627,7 @@ class Playlist : public QAbstractListModel {
   int dynamic_items_pending_;
   // The number of pending items which are not being generated yet, since only one batch is generated at a time.
   int dynamic_items_queued_;
+  int pending_inserts_;
   quint64 dynamic_generation_;
   QPointer<PlaylistGeneratorInserter> dynamic_inserter_;
 

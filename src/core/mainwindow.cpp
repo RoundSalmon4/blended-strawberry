@@ -1763,15 +1763,10 @@ void MainWindow::SaveGeometry() {
 
 void MainWindow::PlayIndex(const QModelIndex &idx, Playlist::AutoScroll autoscroll) {
 
-  if (!idx.isValid()) return;
+  // The song can be in another playlist than the current one, like when it's added to the active playlist with MPRIS.
+  const int row = app_->playlist_manager()->SetActiveToPlaylistOfIndex(idx);
+  if (row == -1) return;
 
-  int row = idx.row();
-  if (idx.model() == app_->playlist_manager()->current()->filter()) {
-    // The index was in the proxy model (might've been filtered), so we need to get the actual row in the source model.
-    row = app_->playlist_manager()->current()->filter()->mapToSource(idx).row();
-  }
-
-  app_->playlist_manager()->SetActiveToCurrent();
   // Playing the current song again is a new play, also for the scrobblers, like when double clicking it.
   app_->player()->PlayAt(row, false, 0, EngineBase::TrackChangeType::Manual, autoscroll, true, true);
 
@@ -2086,15 +2081,15 @@ void MainWindow::AddToPlaylistFromAction(QAction *action) {
   PlaylistItemPtrList items;
   SongList songs;
 
-  // Get the selected playlist items
-  const QModelIndexList proxy_indexes = ui_->playlist->view()->selectionModel()->selectedRows();
-  for (const QModelIndex &proxy_index : proxy_indexes) {
+  // Get the selected playlist items in the order of the playlist, the rows of the selection are in the order they were selected.
+  QModelIndexList proxy_indexes = ui_->playlist->view()->selectionModel()->selectedRows();
+  std::sort(proxy_indexes.begin(), proxy_indexes.end());
+  for (const QModelIndex &proxy_index : std::as_const(proxy_indexes)) {
     const QModelIndex source_index = app_->playlist_manager()->current()->filter()->mapToSource(proxy_index);
     if (!source_index.isValid()) continue;
     PlaylistItemPtr item = app_->playlist_manager()->current()->item_at(source_index.row());
     if (!item) continue;
-    // Insert copies, so the items are not shared between the playlists, or between rows when adding to the current playlist.
-    items << item->Copy();
+    items << item;
     songs << item->EffectiveMetadata();
   }
 
@@ -2106,14 +2101,14 @@ void MainWindow::AddToPlaylistFromAction(QAction *action) {
     app_->playlist_manager()->New(Song::GetNameForNewPlaylist(songs));
     if (app_->playlist_manager()->current()->id() != current_id) {
       // I'm sure the new playlist was created and is selected, so I can just insert items
-      app_->playlist_manager()->current()->InsertItems(items);
+      app_->playlist_manager()->current()->InsertItemCopies(items);
       // Set back the current playlist
       app_->playlist_manager()->SetCurrentPlaylist(current_id);
     }
   }
   else {
     // We're inserting in a existing playlist
-    app_->playlist_manager()->playlist(destination)->InsertItems(items);
+    app_->playlist_manager()->playlist(destination)->InsertItemCopies(items);
   }
 
 }
@@ -2348,7 +2343,8 @@ void MainWindow::ShowPlaylistContextMenu(const QPoint global_pos, const QModelIn
       // Don't add the current playlist
       if (playlist_id != app_->playlist_manager()->current()->id()) {
         QAction *existing_playlist = new QAction(playlist_add_to_another_menu_);
-        existing_playlist->setText(app_->playlist_manager()->playlist_name(playlist_id));
+        // A single "&" marks the shortcut key of the action, and is not shown.
+        existing_playlist->setText(app_->playlist_manager()->playlist_name(playlist_id).replace(u'&', "&&"_L1));
         existing_playlist->setData(playlist_id);
         playlist_add_to_another_menu_->addAction(existing_playlist);
       }
@@ -2656,7 +2652,8 @@ void MainWindow::SetColumnValue(Playlist *playlist, const QList<QPersistentModel
     PlaylistItemPtr item = playlist->item_at(source_index.row());
     if (!item) continue;
     const Song song = item->OriginalMetadata();
-    if (!song.is_valid()) continue;
+    // Like the tag editor, songs which can't be edited are skipped, the tags of a CUE sheet track would be written to the file of all its tracks.
+    if (!song.IsEditable()) continue;
     if (song.url().isLocalFile()) {
       // Only the value is written, the other tags are read from the file, the playlist can have older tags.
       playlist->SaveColumnValue(source_index, column, value);

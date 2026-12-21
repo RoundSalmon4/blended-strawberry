@@ -22,7 +22,6 @@
 #include "config.h"
 
 #include <algorithm>
-#include <utility>
 
 #include <QWidget>
 #include <QAbstractItemModel>
@@ -130,39 +129,40 @@ void QueueView::CurrentPlaylistChanged(Playlist *playlist) {
 
   ui_->list->setModel(current_playlist_->queue());
 
+  // Qt creates a new selection model for the list and its header each time the model is changed, and only deletes the old ones with their model or the list.
+  const QList<QItemSelectionModel*> selection_models = ui_->list->findChildren<QItemSelectionModel*>();
+  for (QItemSelectionModel *selection_model : selection_models) {
+    if (selection_model != ui_->list->selectionModel()) selection_model->deleteLater();
+  }
+
   QObject::connect(ui_->list->selectionModel(), &QItemSelectionModel::currentChanged, this, &QueueView::UpdateButtonState);
   QObject::connect(ui_->list->selectionModel(), &QItemSelectionModel::selectionChanged, this, &QueueView::UpdateButtonState);
+
+  // The new queue can have songs when the previous one was empty, and nothing is selected in it.
+  UpdateButtonState();
 
   QMetaObject::invokeMethod(current_playlist_->queue(), &Queue::UpdateSummaryText);
 
 }
 
-void QueueView::MoveUp() {
+QList<int> QueueView::SelectedRows() const {
 
-  QModelIndexList indexes = ui_->list->selectionModel()->selectedRows();
-  std::stable_sort(indexes.begin(), indexes.end());
+  QList<int> rows;
+  const QModelIndexList indexes = ui_->list->selectionModel()->selectedRows();
+  rows.reserve(indexes.count());
+  for (const QModelIndex &idx : indexes) rows << idx.row();
+  std::sort(rows.begin(), rows.end());
 
-  if (indexes.isEmpty() || indexes.first().row() == 0) return;
-
-  for (const QModelIndex &idx : std::as_const(indexes)) {
-    current_playlist_->queue()->MoveUp(idx.row());
-  }
+  return rows;
 
 }
 
+void QueueView::MoveUp() {
+  current_playlist_->queue()->MoveUp(SelectedRows());
+}
+
 void QueueView::MoveDown() {
-
-  QModelIndexList indexes = ui_->list->selectionModel()->selectedRows();
-  std::stable_sort(indexes.begin(), indexes.end());
-
-  if (indexes.isEmpty() || indexes.last().row() == current_playlist_->queue()->rowCount() - 1) {
-    return;
-  }
-
-  for (int i = static_cast<int>(indexes.count() - 1); i >= 0; --i) {
-    current_playlist_->queue()->MoveDown(indexes[i].row());
-  }
-
+  current_playlist_->queue()->MoveDown(SelectedRows());
 }
 
 void QueueView::Clear() {

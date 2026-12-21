@@ -41,8 +41,11 @@
 #include <QHeaderView>
 #include <QHostAddress>
 #include <QIODevice>
+#include <QItemSelection>
+#include <QItemSelectionModel>
 #include <QKeySequence>
 #include <QList>
+#include <QLineEdit>
 #include <QMimeData>
 #include <QModelIndex>
 #include <QMutexLocker>
@@ -73,6 +76,7 @@
 
 #include "includes/scoped_ptr.h"
 #include "includes/shared_ptr.h"
+#include "constants/timeconstants.h"
 #include "core/database.h"
 #include "core/mimedata.h"
 #include "core/settings.h"
@@ -93,6 +97,7 @@
 #include "playlist/playlistlistmodel.h"
 #include "playlist/playlistmanager.h"
 #include "smartplaylists/playlistgenerator.h"
+#include "smartplaylists/playlistgeneratormimedata.h"
 #include "smartplaylists/playlistquerygenerator.h"
 #include "playlist/playlistsequence.h"
 #include "playlist/playlistfilter.h"
@@ -723,6 +728,50 @@ TEST_F(PlaylistManagerTest, ClosedPlaylistIsKeptUntilNewestSaveIsDone) {
 
 }
 
+// Regression test: a closed favorite playlist was deleted when it was saved, also when a smart playlist was still being generated for it, so the generated songs were never added and saved.
+TEST_F(PlaylistManagerTest, ClosedFavoritePlaylistIsKeptUntilSongsBeingAddedAreSaved) {
+
+  // Generates a stream item when the test lets it.
+  class WaitingGenerator : public PlaylistGenerator {
+   public:
+    explicit WaitingGenerator(QSemaphore *semaphore) : semaphore_(semaphore) {}
+    Type type() const override { return Type::Query; }
+    void Load(const QByteArray &data) override { Q_UNUSED(data) }
+    QByteArray Save() const override { return QByteArray(); }
+    PlaylistItemPtrList Generate() override {
+      semaphore_->acquire();
+      return PlaylistItemPtrList() << MakeStreamItem(u"Generated"_s);
+    }
+
+   private:
+    QSemaphore *semaphore_;
+  };
+
+  const int id = AddPlaylistWithPendingItem(true);
+  if (HasFatalFailure()) return;
+  QPointer<Playlist> playlist = playlist_manager_->playlist(id);
+
+  QSemaphore semaphore;
+  // The generating thread uses the semaphore, so it has to be done before the semaphore is deleted.
+  const auto finish_generating = qScopeGuard([&semaphore]() {
+    if (semaphore.available() == 0) semaphore.release();
+    QThreadPool::globalInstance()->waitForDone(10000);
+  });
+  playlist->InsertSmartPlaylist(make_shared<WaitingGenerator>(&semaphore));
+  ASSERT_TRUE(playlist_manager_->Close(id));
+
+  // The closed playlist is saved while the songs are being generated, it's kept after that.
+  ASSERT_TRUE(QTest::qWaitFor([this, id]() { return SavedTitles(id) == QStringList(u"Added"_s); }, 5000));
+  QTest::qWait(200);
+  QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+  ASSERT_FALSE(playlist.isNull());
+
+  semaphore.release();
+  ASSERT_TRUE(QTest::qWaitFor([&playlist]() { return playlist.isNull(); }, 10000));
+  EXPECT_EQ(QStringList({u"Added"_s, u"Generated"_s}), SavedTitles(id));
+
+}
+
 // Regression test: the playlist created on the first run was not counted, so it was never reported that the playlists were loaded.
 TEST_F(PlaylistManagerTest, AllPlaylistsLoadedIsSentOnFirstRun) {
 
@@ -1140,6 +1189,94 @@ TEST_F(PlaylistManagerTest, SwitchingPlaylistsKeepsTheirSortState) {
 
 }
 
+QStringList SelectedTitles(const PlaylistView *view) {
+
+  QStringList titles;
+  const QModelIndexList indexes = view->selectionModel()->selectedRows(static_cast<int>(Playlist::Column::Title));
+  for (const QModelIndex &idx : indexes) {
+    titles << idx.data().toString();
+  }
+  titles.sort();
+  return titles;
+
+}
+
+// Regression test: the selection was kept by its first and last row, after sorting the summary had the wrong number of selected songs, and other songs were selected when switching back to the playlist.
+TEST_F(PlaylistManagerTest, SelectionIsKeptWhenRowsAreSortedOrInserted) {
+
+  playlist_container_.SetManager(SharedPtr<PlaylistManager>(playlist_manager_.get(), [](PlaylistManager *manager) { Q_UNUSED(manager) }));
+  WaitForOpenPlaylistsRestored();
+  PlaylistView *view = playlist_container_.view();
+
+  QString summary;
+  QObject::connect(&*playlist_manager_, &PlaylistManager::SummaryTextChanged, &playlist_container_, [&summary](const QString &text) { summary = text; });
+
+  const int first_id = playlist_manager_->current_id();
+  Playlist *first_playlist = playlist_manager_->current();
+  PlaylistItemPtrList items;
+  for (const QString &title : {u"J"_s, u"I"_s, u"H"_s, u"G"_s, u"F"_s, u"E"_s, u"D"_s, u"C"_s, u"B"_s, u"A"_s}) {
+    items << MakeStreamItem(title);
+  }
+  first_playlist->InsertItems(items);
+  playlist_manager_->SetCurrentPlaylist(first_id);
+  ASSERT_EQ(first_playlist->filter(), view->model());
+
+  view->selectionModel()->select(QItemSelection(view->model()->index(1, 0), view->model()->index(3, view->model()->columnCount() - 1)), QItemSelectionModel::ClearAndSelect);
+  ASSERT_EQ(QStringList({u"G"_s, u"H"_s, u"I"_s}), SelectedTitles(view));
+  EXPECT_TRUE(summary.startsWith(u"3 selected of"_s)) << summary.toStdString();
+
+  first_playlist->sort(static_cast<int>(Playlist::Column::Title), Qt::AscendingOrder);
+  ASSERT_EQ(u"A"_s, first_playlist->item_at(0)->EffectiveMetadata().title());
+  EXPECT_EQ(QStringList({u"G"_s, u"H"_s, u"I"_s}), SelectedTitles(view));
+  EXPECT_TRUE(summary.startsWith(u"3 selected of"_s)) << summary.toStdString();
+
+  playlist_manager_->New(u"Second"_s);
+  WaitForRestoreFinished(playlist_manager_->current());
+
+  // A song inserted between the selected songs while the playlist isn't shown is not selected.
+  first_playlist->InsertItems(PlaylistItemPtrList() << MakeStreamItem(u"New"_s), 7);
+  ASSERT_EQ(u"New"_s, first_playlist->item_at(7)->EffectiveMetadata().title());
+
+  playlist_manager_->SetCurrentPlaylist(first_id);
+  ASSERT_EQ(first_playlist->filter(), view->model());
+  EXPECT_EQ(QStringList({u"G"_s, u"H"_s, u"I"_s}), SelectedTitles(view));
+  EXPECT_TRUE(summary.startsWith(u"3 selected of"_s)) << summary.toStdString();
+
+}
+
+// Regression test: the summary was updated before the filter handled removed rows, so the length of the selected songs was taken from other rows.
+TEST_F(PlaylistManagerTest, SummaryHasLengthOfSelectedSongsAfterRowsAreRemoved) {
+
+  playlist_container_.SetManager(SharedPtr<PlaylistManager>(playlist_manager_.get(), [](PlaylistManager *manager) { Q_UNUSED(manager) }));
+  WaitForOpenPlaylistsRestored();
+  PlaylistView *view = playlist_container_.view();
+
+  QString summary;
+  QObject::connect(&*playlist_manager_, &PlaylistManager::SummaryTextChanged, &playlist_container_, [&summary](const QString &text) { summary = text; });
+
+  const int id = playlist_manager_->current_id();
+  Playlist *playlist = playlist_manager_->current();
+  PlaylistItemPtrList items;
+  for (int i = 1; i <= 6; ++i) {
+    Song song(Song::Source::Stream);
+    song.Init(u"Title"_s + QString::number(i), u"Artist"_s, u"Album"_s, i * 60 * kNsecPerSec);
+    song.set_url(QUrl(u"http://example.com/"_s + QString::number(i)));
+    items << PlaylistItem::NewFromSong(song);
+  }
+  playlist->InsertItems(items);
+  playlist_manager_->SetCurrentPlaylist(id);
+  ASSERT_EQ(playlist->filter(), view->model());
+
+  view->selectionModel()->select(QItemSelection(view->model()->index(3, 0), view->model()->index(4, view->model()->columnCount() - 1)), QItemSelectionModel::ClearAndSelect);
+  ASSERT_TRUE(summary.startsWith(u"2 selected of 6 track"_s)) << summary.toStdString();
+  const QString expected_summary = QString(summary).replace(u"of 6 track"_s, u"of 4 track"_s);
+
+  ASSERT_TRUE(playlist->removeRows(0, 2));
+  ASSERT_EQ(4, playlist->rowCount());
+  EXPECT_EQ(expected_summary, summary);
+
+}
+
 // Drags the data over the tab and drops it.
 void DropOnTab(PlaylistTabBar *tab_bar, const int tab_index, const QMimeData *mimedata) {
 #if QT_VERSION >= QT_VERSION_CHECK(6, 12, 0)
@@ -1201,6 +1338,39 @@ TEST_F(PlaylistManagerTest, RowsDroppedOnOwnTabAreNotMoved) {
   EXPECT_EQ(second_playlist, playlist_manager_->current());
   ASSERT_EQ(1, second_playlist->rowCount(QModelIndex()));
   EXPECT_EQ(u"A"_s, second_playlist->item_at(0)->EffectiveMetadata().title());
+
+}
+
+// Regression test: the timer which selects the hovered tab was still running after a drop, so when a dynamic smart playlist dropped on a tab was opened in a new playlist, the view went back to the hovered tab.
+TEST_F(PlaylistManagerTest, HoveredTabIsNotSelectedAfterDrop) {
+
+  WaitForOpenPlaylistsRestored();
+  Playlist *first_playlist = playlist_manager_->current();
+  playlist_manager_->New(u"Second"_s);
+  Playlist *second_playlist = playlist_manager_->current();
+  ASSERT_NE(first_playlist, second_playlist);
+  WaitForOpenPlaylistsRestored();
+  first_playlist->InsertItems(PlaylistItemPtrList() << MakeStreamItem(u"A"_s));
+
+  PlaylistTabBar tab_bar;
+  // The manager is owned by the test.
+  tab_bar.SetManager(SharedPtr<PlaylistManager>(playlist_manager_.get(), [](PlaylistManager *manager) { Q_UNUSED(manager) }));
+  tab_bar.InsertTab(first_playlist->id(), 0, u"First"_s, false);
+  tab_bar.InsertTab(second_playlist->id(), 1, u"Second"_s, false);
+  QObject::connect(&tab_bar, &PlaylistTabBar::CurrentIdChanged, &*playlist_manager_, &PlaylistManager::SetCurrentPlaylist);
+  tab_bar.resize(tab_bar.sizeHint());
+  tab_bar.show();
+
+  ScopedPtr<QMimeData> mimedata(first_playlist->mimeData(QModelIndexList() << first_playlist->index(0, 0)));
+  ASSERT_TRUE(mimedata);
+  DropOnTab(&tab_bar, 0, mimedata.get());
+  if (HasFatalFailure()) return;
+  ASSERT_EQ(0, tab_bar.currentIndex());
+
+  // Another playlist is shown after the drop, the hovered tab would be selected after 500 ms.
+  tab_bar.setCurrentIndex(1);
+  EXPECT_FALSE(QTest::qWaitFor([&tab_bar]() { return tab_bar.currentIndex() != 1; }, 1000));
+  EXPECT_EQ(second_playlist, playlist_manager_->current());
 
 }
 
@@ -1292,6 +1462,270 @@ TEST_F(PlaylistManagerTest, HidingToolbarClearsFilters) {
   playlist_manager_->SetCurrentPlaylist(second_playlist->id());
   EXPECT_EQ(QString(), search_field->text());
   EXPECT_EQ(2, second_playlist->filter()->rowCount());
+
+  playlist_container_.hide();
+  Settings().remove(QLatin1String(PlaylistSettings::kSettingsGroup));
+
+}
+
+// Regression test: when a song was added to another playlist than the current one to be played now, the song in the same row of the current playlist was played.
+TEST_F(PlaylistManagerTest, PlayRequestedActivatesPlaylistOfSong) {
+
+  WaitForOpenPlaylistsRestored();
+  const auto add_playlist = [this](const QString &name) {
+    playlist_manager_->New(name);
+    Playlist *playlist = playlist_manager_->current();
+    playlist->InsertItems(PlaylistItemPtrList() << MakeStreamItem(name + u'1') << MakeStreamItem(name + u'2') << MakeStreamItem(name + u'3'));
+    return playlist;
+  };
+  Playlist *first_playlist = add_playlist(u"First"_s);
+  Playlist *second_playlist = add_playlist(u"Second"_s);
+  ASSERT_NE(first_playlist, second_playlist);
+  WaitForOpenPlaylistsRestored();
+
+  // Like the main window does.
+  int played_row = -1;
+  QObject::connect(&*playlist_manager_, &PlaylistManager::PlayRequested, &*playlist_manager_, [this, &played_row](const QModelIndex &idx) { played_row = playlist_manager_->SetActiveToPlaylistOfIndex(idx); });
+
+  playlist_manager_->SetActivePlaylist(first_playlist->id());
+  ASSERT_EQ(second_playlist, playlist_manager_->current());
+  first_playlist->InsertItems(PlaylistItemPtrList() << MakeStreamItem(u"New"_s), 1, true);
+  EXPECT_EQ(1, played_row);
+  EXPECT_EQ(first_playlist, playlist_manager_->active());
+  EXPECT_EQ(second_playlist, playlist_manager_->current());
+
+  // The playlist can also be neither the active nor the current playlist.
+  playlist_manager_->SetActivePlaylist(second_playlist->id());
+  first_playlist->InsertItems(PlaylistItemPtrList() << MakeStreamItem(u"Last"_s), -1, true);
+  EXPECT_EQ(4, played_row);
+  EXPECT_EQ(first_playlist, playlist_manager_->active());
+
+  // The view uses the index of the filter.
+  second_playlist->filter()->SetFilterString(u"Second3"_s);
+  ASSERT_EQ(1, second_playlist->filter()->rowCount());
+  EXPECT_EQ(2, playlist_manager_->SetActiveToPlaylistOfIndex(second_playlist->filter()->index(0, 0)));
+  EXPECT_EQ(second_playlist, playlist_manager_->active());
+
+  EXPECT_EQ(-1, playlist_manager_->SetActiveToPlaylistOfIndex(QModelIndex()));
+  EXPECT_EQ(second_playlist, playlist_manager_->active());
+
+}
+
+// Regression test: the filter of a large playlist is delayed, and when return was pressed in the search field before it was applied, the current song was played, although it didn't match.
+TEST_F(PlaylistManagerTest, KeysInSearchFieldApplyDelayedFilter) {
+
+  WaitForOpenPlaylistsRestored();
+  playlist_container_.SetManager(SharedPtr<PlaylistManager>(playlist_manager_.get(), [](PlaylistManager *manager) { Q_UNUSED(manager) }));
+
+  constexpr int kSongs = 5000;
+  SongList songs;
+  songs.reserve(kSongs);
+  for (int i = 0; i < kSongs; ++i) {
+    Song song(Song::Source::Stream);
+    song.Init(u"Title%1"_s.arg(i), u"Artist"_s, u"Album"_s, 123);
+    song.set_url(QUrl(u"https://example.com/%1"_s.arg(i)));
+    songs << song;
+  }
+  playlist_manager_->New(u"Large"_s, songs);
+  Playlist *playlist = playlist_manager_->current();
+  ASSERT_EQ(kSongs, playlist->rowCount());
+
+  Settings s;
+  s.beginGroup(PlaylistSettings::kSettingsGroup);
+  s.setValue(PlaylistSettings::kShowToolbar, true);
+  s.endGroup();
+  playlist_container_.ReloadSettings();
+
+  // The header uses the rating delegate when the mouse enters, which is only created by PlaylistView::Init().
+  PlaylistView *view = playlist_container_.view();
+  view->setHeaderHidden(true);
+  view->ReloadSettings();
+  playlist_container_.show();
+  ASSERT_TRUE(QTest::qWaitForWindowExposed(&playlist_container_));
+
+  SearchField *search_field = playlist_container_.findChild<SearchField*>();
+  ASSERT_NE(nullptr, search_field);
+  // There is no line edit on macOS, the native search field sends the keys to the search field itself.
+  QWidget *key_receiver = search_field->findChild<QLineEdit*>();
+  if (!key_receiver) key_receiver = search_field;
+
+  QList<int> played_rows;
+  QObject::connect(view, &PlaylistView::PlayItem, view, [playlist, &played_rows](const QModelIndex &idx) { played_rows << playlist->filter()->mapToSource(idx).row(); });
+
+  view->setCurrentIndex(playlist->filter()->index(0, 0));
+  search_field->setText(u"Title4321"_s);
+  // Not applied yet.
+  ASSERT_EQ(kSongs, playlist->filter()->rowCount());
+  QTest::keyClick(key_receiver, Qt::Key_Return);
+  EXPECT_EQ(1, playlist->filter()->rowCount());
+  EXPECT_EQ(QList<int>() << 4321, played_rows);
+
+  search_field->clear();
+  ASSERT_EQ(kSongs, playlist->filter()->rowCount());
+  view->setCurrentIndex(playlist->filter()->index(0, 0));
+  search_field->setText(u"Title1234"_s);
+  ASSERT_EQ(kSongs, playlist->filter()->rowCount());
+  QTest::keyClick(key_receiver, Qt::Key_Down);
+  EXPECT_EQ(1, playlist->filter()->rowCount());
+  EXPECT_EQ(1234, playlist->filter()->mapToSource(view->currentIndex()).row());
+
+  playlist_container_.hide();
+  Settings().remove(QLatin1String(PlaylistSettings::kSettingsGroup));
+
+}
+
+// Regression test: return in the search field did nothing when the filter had no matches before, since there was no current song anymore.
+TEST_F(PlaylistManagerTest, ReturnInSearchFieldPlaysFirstMatchAfterNoMatches) {
+
+  WaitForOpenPlaylistsRestored();
+  playlist_container_.SetManager(SharedPtr<PlaylistManager>(playlist_manager_.get(), [](PlaylistManager *manager) { Q_UNUSED(manager) }));
+
+  SongList songs;
+  for (int i = 0; i < 4; ++i) {
+    Song song(Song::Source::Stream);
+    song.Init(i < 2 ? u"First%1"_s.arg(i) : u"Second%1"_s.arg(i), u"Artist"_s, u"Album"_s, 123);
+    song.set_url(QUrl(u"https://example.com/%1"_s.arg(i)));
+    songs << song;
+  }
+  playlist_manager_->New(u"Playlist"_s, songs);
+  Playlist *playlist = playlist_manager_->current();
+  ASSERT_EQ(4, playlist->rowCount());
+
+  Settings s;
+  s.beginGroup(PlaylistSettings::kSettingsGroup);
+  s.setValue(PlaylistSettings::kShowToolbar, true);
+  s.endGroup();
+  playlist_container_.ReloadSettings();
+
+  // The header uses the rating delegate when the mouse enters, which is only created by PlaylistView::Init().
+  PlaylistView *view = playlist_container_.view();
+  view->setHeaderHidden(true);
+  view->ReloadSettings();
+  playlist_container_.show();
+  ASSERT_TRUE(QTest::qWaitForWindowExposed(&playlist_container_));
+
+  SearchField *search_field = playlist_container_.findChild<SearchField*>();
+  ASSERT_NE(nullptr, search_field);
+  // There is no line edit on macOS, the native search field sends the keys to the search field itself.
+  QWidget *key_receiver = search_field->findChild<QLineEdit*>();
+  if (!key_receiver) key_receiver = search_field;
+
+  QList<int> played_rows;
+  QObject::connect(view, &PlaylistView::PlayItem, view, [playlist, &played_rows](const QModelIndex &idx) { played_rows << playlist->filter()->mapToSource(idx).row(); });
+
+  // Nothing is played without a match.
+  view->setCurrentIndex(playlist->filter()->index(0, 0));
+  search_field->setText(u"None"_s);
+  ASSERT_EQ(0, playlist->filter()->rowCount());
+  QTest::keyClick(key_receiver, Qt::Key_Return);
+  EXPECT_EQ(QList<int>(), played_rows);
+
+  search_field->setText(u"Second"_s);
+  ASSERT_EQ(2, playlist->filter()->rowCount());
+  ASSERT_FALSE(view->currentIndex().isValid());
+  QTest::keyClick(key_receiver, Qt::Key_Return);
+  EXPECT_EQ(QList<int>() << 2, played_rows);
+
+  // The current song is played when there is one.
+  view->setCurrentIndex(playlist->filter()->index(1, 0));
+  QTest::keyClick(key_receiver, Qt::Key_Enter);
+  EXPECT_EQ(QList<int>() << 2 << 3, played_rows);
+
+  playlist_container_.hide();
+  Settings().remove(QLatin1String(PlaylistSettings::kSettingsGroup));
+
+}
+
+// Regression test: down in the search field skipped the first match when the selected song didn't match, and selected nothing when there was only one match.
+TEST_F(PlaylistManagerTest, DownInSearchFieldSelectsFirstMatch) {
+
+
+  WaitForOpenPlaylistsRestored();
+  playlist_container_.SetManager(SharedPtr<PlaylistManager>(playlist_manager_.get(), [](PlaylistManager *manager) { Q_UNUSED(manager) }));
+
+  SongList songs;
+  for (int i = 0; i < 4; ++i) {
+    Song song(Song::Source::Stream);
+    song.Init(i < 2 ? u"First%1"_s.arg(i) : u"Second%1"_s.arg(i), u"Artist"_s, u"Album"_s, 123);
+    song.set_url(QUrl(u"https://example.com/%1"_s.arg(i)));
+    songs << song;
+  }
+  playlist_manager_->New(u"Playlist"_s, songs);
+  Playlist *playlist = playlist_manager_->current();
+  ASSERT_EQ(4, playlist->rowCount());
+
+  Settings s;
+  s.beginGroup(PlaylistSettings::kSettingsGroup);
+  s.setValue(PlaylistSettings::kShowToolbar, true);
+  s.endGroup();
+  playlist_container_.ReloadSettings();
+
+  // The header uses the rating delegate when the mouse enters, which is only created by PlaylistView::Init().
+  PlaylistView *view = playlist_container_.view();
+  view->setHeaderHidden(true);
+  view->ReloadSettings();
+  playlist_container_.show();
+  ASSERT_TRUE(QTest::qWaitForWindowExposed(&playlist_container_));
+
+  SearchField *search_field = playlist_container_.findChild<SearchField*>();
+  ASSERT_NE(nullptr, search_field);
+  // There is no line edit on macOS, the native search field sends the keys to the search field itself.
+  QWidget *key_receiver = search_field->findChild<QLineEdit*>();
+  if (!key_receiver) key_receiver = search_field;
+
+  const auto selected_rows = [playlist, view]() {
+    QList<int> rows;
+    const QModelIndexList indexes = view->selectionModel()->selectedRows();
+    for (const QModelIndex &idx : indexes) rows << playlist->filter()->mapToSource(idx).row();
+    return rows;
+  };
+  const auto current_row = [playlist, view]() { return playlist->filter()->mapToSource(view->currentIndex()).row(); };
+
+  // The first song of the playlist is not skipped without a filter either.
+  ASSERT_EQ(QList<int>(), selected_rows());
+  QTest::keyClick(key_receiver, Qt::Key_Down);
+  EXPECT_EQ(QList<int>() << 0, selected_rows());
+
+  // The matches are after the selected song.
+  search_field->setText(u"Second"_s);
+  ASSERT_EQ(2, playlist->filter()->rowCount());
+  ASSERT_EQ(QList<int>(), selected_rows());
+  QTest::keyClick(key_receiver, Qt::Key_Down);
+  EXPECT_EQ(QList<int>() << 2, selected_rows());
+  EXPECT_EQ(2, current_row());
+  // It moves on from a selected match.
+  QTest::keyClick(key_receiver, Qt::Key_Down);
+  EXPECT_EQ(QList<int>() << 3, selected_rows());
+
+  // The matches are before the selected song.
+  search_field->setText(u"First"_s);
+  ASSERT_EQ(2, playlist->filter()->rowCount());
+  ASSERT_EQ(QList<int>(), selected_rows());
+  QTest::keyClick(key_receiver, Qt::Key_PageDown);
+  EXPECT_EQ(QList<int>() << 0, selected_rows());
+
+  // There is only one match.
+  for (const Qt::Key key : {Qt::Key_Down, Qt::Key_PageUp, Qt::Key_PageDown}) {
+    SCOPED_TRACE(key);
+    search_field->clear();
+    view->setCurrentIndex(playlist->filter()->index(0, 0));
+    search_field->setText(u"Second3"_s);
+    ASSERT_EQ(1, playlist->filter()->rowCount());
+    ASSERT_EQ(QList<int>(), selected_rows());
+    QTest::keyClick(key_receiver, key);
+    EXPECT_EQ(QList<int>() << 3, selected_rows());
+  }
+
+  // The current song is selected when the search was cleared.
+  search_field->clear();
+  view->setCurrentIndex(playlist->filter()->index(0, 0));
+  search_field->setText(u"Second"_s);
+  search_field->clear();
+  ASSERT_EQ(4, playlist->filter()->rowCount());
+  ASSERT_EQ(QList<int>(), selected_rows());
+  ASSERT_EQ(2, current_row());
+  QTest::keyClick(key_receiver, Qt::Key_Down);
+  EXPECT_EQ(QList<int>() << 2, selected_rows());
 
   playlist_container_.hide();
   Settings().remove(QLatin1String(PlaylistSettings::kSettingsGroup));
@@ -2402,6 +2836,31 @@ TEST_F(PlaylistMissingMetadataTest, MissingMetadataIsLoadedWhenDraggedToOtherPla
 
 }
 
+// Regression test: songs added to another playlist from the playlist menu before their tags were loaded were copied without them, and only the songs in the first playlist were updated.
+TEST_F(PlaylistMissingMetadataTest, MissingMetadataIsLoadedWhenCopiedToOtherPlaylist) {
+
+  WaitForOpenPlaylistsRestored();
+  Playlist *source_playlist = playlist_manager_->current();
+  const PlaylistItemPtrList items = PlaylistItemPtrList() << MakeUnloadedItem(u"first.flac"_s) << MakeUnloadedItem(u"second.flac"_s);
+  source_playlist->InsertItems(items);
+  playlist_manager_->New(u"Second"_s);
+  WaitForOpenPlaylistsRestored();
+  Playlist *playlist = playlist_manager_->current();
+  ASSERT_NE(source_playlist, playlist);
+
+  playlist->InsertItemCopies(items);
+  ASSERT_EQ(2, playlist->rowCount(QModelIndex()));
+  EXPECT_TRUE(QTest::qWaitFor([playlist]() { return IsLoaded(playlist->item_at(0)) && IsLoaded(playlist->item_at(1)); }, 10000));
+
+  // The items are not shared between the playlists.
+  for (int row = 0; row < items.count(); ++row) {
+    EXPECT_EQ(items[row], source_playlist->item_at(row)) << row;
+    EXPECT_NE(items[row], playlist->item_at(row)) << row;
+    EXPECT_NE(items[row]->uuid(), playlist->item_at(row)->uuid()) << row;
+  }
+
+}
+
 // Regression test: a song edited in the playlist was only saved after the file was written and read again, so the edit was lost in the playlist when it was closed before that.
 TEST_F(PlaylistMissingMetadataTest, EditIsSavedWhenPlaylistIsClosed) {
 
@@ -2448,12 +2907,13 @@ TEST_F(PlaylistManagerTest, DeletedPlaylistStopsLoadingFiles) {
 
     // Keep the threads busy, so the playlist is deleted before the files are loaded.
     QThreadPool *threadpool = QThreadPool::globalInstance();
-    QSemaphore semaphore;
+    // The semaphore is shared with the threads, since some of them can still be waiting to acquire it when the inserter is finished.
+    const SharedPtr<QSemaphore> semaphore = make_shared<QSemaphore>();
     const int thread_count = threadpool->maxThreadCount();
-    for (int i = 0; i < thread_count; ++i) threadpool->start([&semaphore]() { semaphore.acquire(); });
+    for (int i = 0; i < thread_count; ++i) threadpool->start([semaphore]() { semaphore->acquire(); });
     inserter->Load(playlist, -1, false, false, false, urls);
     if (delete_playlist) delete playlist;
-    semaphore.release(thread_count);
+    semaphore->release(thread_count);
 
     ASSERT_TRUE(QTest::qWaitFor([&inserter]() { return inserter.isNull(); }, 10000));
     EXPECT_EQ(delete_playlist ? 0 : 5, errors.load());
@@ -2518,6 +2978,36 @@ TEST_F(PlaylistManagerTest, FailedRestoreKeepsSavedItems) {
   playlist->SavePending();
   QCoreApplication::processEvents();
   EXPECT_EQ(QStringList() << u"Saved"_s << u"Added"_s << u"Added later"_s, SavedTitles(id));
+
+}
+
+// Sorting a playlist which fails to restore is dropped, and sorting it after that also sorts the saved songs when they are restored.
+TEST_F(PlaylistManagerTest, SortWithFailedRestoreSortsSavedItems) {
+
+  int id = -1;
+  AddPlaylistWithFailedRestore(id);
+  if (HasFatalFailure()) return;
+  Playlist *playlist = playlist_manager_->playlist(id);
+
+  playlist->InsertItems(PlaylistItemPtrList() << MakeStreamItem(u"B"_s) << MakeStreamItem(u"A"_s));
+  playlist->SavePending();
+  ASSERT_TRUE(playlist->is_restoring());
+  playlist->sort(static_cast<int>(Playlist::Column::Title), Qt::AscendingOrder);
+  QSignalSpy sort_state_spy(playlist, &Playlist::SortStateChanged);
+  ASSERT_TRUE(QTest::qWaitFor([playlist]() { return !playlist->is_restoring(); }, 5000));
+  ASSERT_TRUE(playlist->has_unrestored_items());
+  EXPECT_EQ(1, sort_state_spy.count());
+  EXPECT_FALSE(playlist->is_sorted());
+
+  SetPlaylistItemsReadable(true);
+  playlist->sort(static_cast<int>(Playlist::Column::Title), Qt::AscendingOrder);
+  EXPECT_TRUE(playlist->is_sorted());
+  playlist->SavePending();
+  ASSERT_TRUE(QTest::qWaitFor([playlist]() { return !playlist->has_unrestored_items(); }, 5000));
+  EXPECT_TRUE(playlist->is_sorted());
+  playlist->SavePending();
+  QCoreApplication::processEvents();
+  EXPECT_EQ(QStringList() << u"A"_s << u"B"_s << u"Saved"_s, SavedTitles(id));
 
 }
 
@@ -2689,6 +3179,76 @@ TEST_F(PlaylistManagerTest, RestoringKeepsNewerLastPlayed) {
     EXPECT_EQ(expected_titles, SavedTitles(id));
     EXPECT_EQ(expected_last_played, playlist_backend_->GetPlaylist(id).last_played);
   }
+
+}
+
+// Regression test: adding a dynamic smart playlist to a normal playlist turned it into a dynamic playlist, so the songs which were already in it were removed while playing.
+TEST_F(PlaylistManagerTest, DynamicSmartPlaylistIsNotAddedToPlaylistWithSongs) {
+
+  class StreamGenerator : public PlaylistGenerator {
+   public:
+    explicit StreamGenerator(const bool dynamic) : dynamic_(dynamic) {}
+    Type type() const override { return Type::Query; }
+    void Load(const QByteArray &data) override { Q_UNUSED(data); }
+    QByteArray Save() const override { return QByteArray(); }
+    bool is_dynamic() const override { return dynamic_; }
+    PlaylistItemPtrList Generate() override { return PlaylistItemPtrList() << MakeStreamItem(u"Generated1"_s) << MakeStreamItem(u"Generated2"_s); }
+
+   private:
+    bool dynamic_;
+  };
+
+  const auto drop = [](Playlist *playlist, const bool dynamic, const bool clear_first = false, const bool play_now = false) {
+    PlaylistGeneratorMimeData mimedata(make_shared<StreamGenerator>(dynamic));
+    mimedata.name_for_new_playlist_ = u"Smart"_s;
+    mimedata.clear_first_ = clear_first;
+    mimedata.play_now_ = play_now;
+    EXPECT_TRUE(playlist->dropMimeData(&mimedata, Qt::CopyAction, -1, 0, QModelIndex()));
+  };
+
+  WaitForOpenPlaylistsRestored();
+  playlist_manager_->New(u"Own"_s);
+  WaitForOpenPlaylistsRestored();
+  Playlist *playlist = playlist_manager_->current();
+  playlist->InsertItems(PlaylistItemPtrList() << MakeStreamItem(u"Own"_s));
+  const qsizetype playlists = playlist_manager_->playlist_ids().count();
+
+  // It's added to a new playlist.
+  QSignalSpy spy_play(&*playlist_manager_, &PlaylistManager::PlayRequested);
+  drop(playlist, true, false, true);
+  ASSERT_TRUE(QTest::qWaitFor([this, playlist]() { return playlist_manager_->current() != playlist && playlist_manager_->current()->rowCount() == 2; }, 5000));
+  Playlist *dynamic_playlist = playlist_manager_->current();
+  EXPECT_EQ(playlists + 1, playlist_manager_->playlist_ids().count());
+  EXPECT_EQ(u"Smart"_s, playlist_manager_->GetPlaylistName(dynamic_playlist->id()));
+  EXPECT_TRUE(dynamic_playlist->is_dynamic());
+  ASSERT_EQ(1, spy_play.count());
+  EXPECT_EQ(dynamic_playlist, spy_play.first().first().toModelIndex().model());
+  EXPECT_FALSE(playlist->is_dynamic());
+  EXPECT_EQ(1, playlist->rowCount());
+
+  // A playlist which is already dynamic is used.
+  drop(dynamic_playlist, true);
+  ASSERT_TRUE(QTest::qWaitFor([dynamic_playlist]() { return dynamic_playlist->rowCount() == 4; }, 5000));
+
+  // A smart playlist which is not dynamic is added to the playlist.
+  drop(playlist, false);
+  ASSERT_TRUE(QTest::qWaitFor([playlist]() { return playlist->rowCount() == 3; }, 5000));
+  EXPECT_FALSE(playlist->is_dynamic());
+
+  // The playlist is replaced.
+  drop(playlist, true, true);
+  ASSERT_TRUE(QTest::qWaitFor([playlist]() { return playlist->rowCount() == 2; }, 5000));
+  EXPECT_TRUE(playlist->is_dynamic());
+
+  // An empty playlist is used.
+  EXPECT_EQ(playlists + 1, playlist_manager_->playlist_ids().count());
+  playlist_manager_->New(u"Empty"_s);
+  WaitForOpenPlaylistsRestored();
+  Playlist *empty_playlist = playlist_manager_->current();
+  drop(empty_playlist, true);
+  ASSERT_TRUE(QTest::qWaitFor([empty_playlist]() { return empty_playlist->rowCount() == 2; }, 5000));
+  EXPECT_TRUE(empty_playlist->is_dynamic());
+  EXPECT_EQ(playlists + 2, playlist_manager_->playlist_ids().count());
 
 }
 

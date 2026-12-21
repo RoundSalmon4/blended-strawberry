@@ -38,7 +38,6 @@
 #include <QStringList>
 #include <QStringDecoder>
 #include <QUrl>
-#include <QRegularExpression>
 #include <QSettings>
 
 #include "includes/shared_ptr.h"
@@ -86,11 +85,10 @@ ParserBase::LoadResult M3UParser::Load(QIODevice *device, const QString &playlis
 QString M3UParser::DecodeLocation(const QString &location, const QDir &dir) {
 
   // URLs are decoded when they are loaded.
-  static const QRegularExpression regex_url_schema(u"^[a-z]{2,}:"_s, QRegularExpression::CaseInsensitiveOption);
-  if (!location.contains(u'%') || location.contains(regex_url_schema)) return location;
+  if (!location.contains(u'%') || HasUrlScheme(location)) return location;
 
   const QString decoded_location = QUrl::fromPercentEncoding(location.toUtf8());
-  if (decoded_location == location || QFileInfo::exists(dir.absoluteFilePath(location)) || !QFileInfo::exists(dir.absoluteFilePath(decoded_location))) {
+  if (decoded_location == location || QFileInfo::exists(AbsoluteFilename(location, dir)) || !QFileInfo::exists(AbsoluteFilename(decoded_location, dir))) {
     return location;
   }
 
@@ -98,12 +96,11 @@ QString M3UParser::DecodeLocation(const QString &location, const QDir &dir) {
 
 }
 
-bool M3UParser::IsNestedPlaylistReference(const QString &line) {
+bool M3UParser::IsNestedPlaylistReference(const QString &line, const QDir &dir) {
 
   // A URL scheme (http, https, file, and so on) marks a stream or remote entry that LoadSong handles as a track, so only local paths are expanded as nested playlists.
   // Reuse the same scheme detection LoadSong applies so the two stay in agreement.
-  static const QRegularExpression regex_url_schema(u"^[a-z]{2,}:"_s, QRegularExpression::CaseInsensitiveOption);
-  if (line.contains(regex_url_schema)) {
+  if (IsUrl(line, dir)) {
     return false;
   }
 
@@ -145,15 +142,15 @@ void M3UParser::ParsePlaylistData(QIODevice *device, const QDir &dir, QSet<QStri
       }
     }
     else if (!line.isEmpty()) {
-      const QString location = DecodeLocation(line, dir);
-      if (IsNestedPlaylistReference(location)) {
+      const QString location = DecodeLocation(ResolveLocation(line), dir);
+      if (IsNestedPlaylistReference(location, dir)) {
         // Nested playlist reference — expand recursively instead of treating as a track.
         // Discard any preceding #EXTINF because metadata describes tracks, not playlists.
         current_metadata = Metadata();
         LoadNested(location, dir, ancestors, expanded, depth, collection_lookup, ret);
       }
       else {
-        Song song = LoadSong(location, 0, current_metadata.track, dir, collection_lookup);
+        Song song = LoadSongOrMissingFile(location, current_metadata.track, dir, collection_lookup);
         // The collection has the metadata of the song, like with the other playlist formats.
         if (song.source() != Song::Source::Collection) {
           if (!current_metadata.title.isEmpty()) {
@@ -166,7 +163,8 @@ void M3UParser::ParsePlaylistData(QIODevice *device, const QDir &dir, QSet<QStri
             song.set_length_nanosec(current_metadata.length);
           }
         }
-        ret << song;
+        // A URL which can't be handled has no URL in the song.
+        if (!song.url().isEmpty()) ret << song;
 
         current_metadata = Metadata();
       }
@@ -189,10 +187,7 @@ void M3UParser::LoadNested(const QString &filename, const QDir &dir, QSet<QStrin
   }
 
   // Resolve the reference path against the current directory.
-  QString abs_path = QDir::cleanPath(filename);
-  if (!QDir::isAbsolutePath(abs_path)) {
-    abs_path = dir.absoluteFilePath(abs_path);
-  }
+  const QString abs_path = AbsoluteFilename(QDir::cleanPath(filename), dir);
 
   // Identify the file by its canonical path when it resolves on disk, otherwise by the cleaned absolute path.
   const QString key = QFileInfo(abs_path).canonicalFilePath();

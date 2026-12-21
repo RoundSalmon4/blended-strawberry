@@ -121,6 +121,9 @@ class PlaylistManager : public PlaylistManagerInterface {
   void SetCurrentPlaylist(const int id) override;
   void SetActivePlaylist(const int id) override;
   void SetActiveToCurrent() override;
+  // Makes the playlist of the index active, the index is either from the playlist or from its filter.
+  // Returns the row in the playlist, or -1 when the index is not from an open playlist, then the active playlist is not changed.
+  int SetActiveToPlaylistOfIndex(const QModelIndex &idx);
 
   void SelectionChanged(const QItemSelection &selection) override;
 
@@ -166,6 +169,7 @@ class PlaylistManager : public PlaylistManagerInterface {
   void ItemsLoadedForSavePlaylist(const QString &playlist_name, const SongList &songs, const QString &filename, const PlaylistSettings::PathType path_type);
   void PlaylistLoadingFinished(Playlist *playlist);
   void ClosedPlaylistSaved(const int id, const quint64 sequence);
+  void NewDynamicPlaylist(const QString &name, PlaylistGeneratorPtr generator, const bool play_now, const bool enqueue, const bool enqueue_next);
 
  private:
   Playlist *AddPlaylist(const int id, const QString &name, const QString &special_type, const QString &ui_path, const bool favorite);
@@ -189,7 +193,7 @@ class PlaylistManager : public PlaylistManagerInterface {
     explicit Data(Playlist *_p = nullptr, const QString &_name = QString()) : p(_p), name(_name), scroll_position(-1) {}
     Playlist *p;
     QString name;
-    QItemSelection selection;
+    QList<QPersistentModelIndex> selected_rows;
     QPersistentModelIndex view_index;
     int scroll_position;
   };
@@ -225,8 +229,8 @@ class PlaylistManager : public PlaylistManagerInterface {
     quint64 save_sequence;
     // The save generation of the playlist when the save notification was queued.
     quint64 save_generation;
-    // The connection saving the playlist when it's restored, disconnected when it's opened again or removed before that.
-    QMetaObject::Connection restore_done_connection;
+    // The connection saving the playlist when it's restored, or when the songs still being loaded are added, disconnected when it's opened again or removed before that.
+    QMetaObject::Connection wait_connection;
   };
   QMap<int, ClosedPlaylist> closed_playlists_;
   quint64 save_sequence_;

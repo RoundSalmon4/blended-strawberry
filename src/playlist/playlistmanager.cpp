@@ -21,6 +21,7 @@
 
 #include "config.h"
 
+#include <algorithm>
 #include <utility>
 
 #include <QtGlobal>
@@ -216,9 +217,31 @@ QList<Playlist*> PlaylistManager::GetAllPlaylists() const {
 }
 
 QItemSelection PlaylistManager::selection(const int id) const {
+
   QMap<int, Data>::const_iterator it = playlists_.find(id);
   if (it == playlists_.constEnd()) return QItemSelection();
-  return it->selection;
+
+  QList<int> rows;
+  rows.reserve(it->selected_rows.count());
+  for (const QPersistentModelIndex &idx : it->selected_rows) {
+    if (idx.isValid()) rows << idx.row();
+  }
+  std::sort(rows.begin(), rows.end());
+  rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
+
+  // Rows next to each other are selected as one range, selecting many ranges is slow.
+  const QAbstractItemModel *model = it->p->filter();
+  const int last_column = model->columnCount() - 1;
+  QItemSelection selection;
+  for (qsizetype i = 0; i < rows.count();) {
+    qsizetype j = i;
+    while (j + 1 < rows.count() && rows[j + 1] == rows[j] + 1) ++j;
+    selection.append(QItemSelectionRange(model->index(rows[i], 0), model->index(rows[j], last_column)));
+    i = j + 1;
+  }
+
+  return selection;
+
 }
 
 QModelIndex PlaylistManager::view_index(const int id) const {
@@ -266,6 +289,7 @@ void PlaylistManager::RegisterPlaylist(Playlist *playlist, const int id, const Q
   QObject::connect(playlist, &Playlist::Error, this, &PlaylistManager::Error);
   QObject::connect(playlist, &Playlist::PlayRequested, this, &PlaylistManager::PlayRequested);
   QObject::connect(playlist, &Playlist::Rename, this, &PlaylistManager::Rename);
+  QObject::connect(playlist, &Playlist::NewDynamicPlaylistRequested, this, &PlaylistManager::NewDynamicPlaylist);
   QObject::connect(playlist, &Playlist::PlaylistItemsAdded, this, &PlaylistManager::PlaylistItemsAdded);
   QObject::connect(playlist, &Playlist::PlaylistItemsRemoved, this, &PlaylistManager::PlaylistItemsRemoved);
   QObject::connect(playlist, &Playlist::PlaylistItemMetadataChanged, this, &PlaylistManager::PlaylistItemMetadataChanged);
@@ -553,6 +577,7 @@ void PlaylistManager::UnregisterPlaylist(Playlist *playlist) {
   QObject::disconnect(playlist, &Playlist::Error, this, &PlaylistManager::Error);
   QObject::disconnect(playlist, &Playlist::PlayRequested, this, &PlaylistManager::PlayRequested);
   QObject::disconnect(playlist, &Playlist::Rename, this, &PlaylistManager::Rename);
+  QObject::disconnect(playlist, &Playlist::NewDynamicPlaylistRequested, this, &PlaylistManager::NewDynamicPlaylist);
   QObject::disconnect(playlist, &Playlist::PlaylistItemsAdded, this, &PlaylistManager::PlaylistItemsAdded);
   QObject::disconnect(playlist, &Playlist::PlaylistItemsRemoved, this, &PlaylistManager::PlaylistItemsRemoved);
   QObject::disconnect(playlist, &Playlist::PlaylistItemMetadataChanged, this, &PlaylistManager::PlaylistItemMetadataChanged);
@@ -579,7 +604,7 @@ void PlaylistManager::KeepClosedPlaylistUntilSaved(const int id, Playlist *playl
   }
 
   // Changes made while restoring are only saved when the playlist is restored.
-  closed_playlist.restore_done_connection = QObject::connect(playlist, &Playlist::RestoreDone, this, [this, id, playlist]() { SaveClosedPlaylist(id, playlist); }, Qt::SingleShotConnection);
+  closed_playlist.wait_connection = QObject::connect(playlist, &Playlist::RestoreDone, this, [this, id, playlist]() { SaveClosedPlaylist(id, playlist); }, Qt::SingleShotConnection);
   closed_playlists_.insert(id, closed_playlist);
 
 }
@@ -593,7 +618,13 @@ void PlaylistManager::SaveClosedPlaylist(const int id, Playlist *playlist) {
 
   // It's restored again before saving when that failed before, the changes are saved when that's done.
   if (playlist->is_restoring()) {
-    it->restore_done_connection = QObject::connect(playlist, &Playlist::RestoreDone, this, [this, id, playlist]() { SaveClosedPlaylist(id, playlist); }, Qt::SingleShotConnection);
+    it->wait_connection = QObject::connect(playlist, &Playlist::RestoreDone, this, [this, id, playlist]() { SaveClosedPlaylist(id, playlist); }, Qt::SingleShotConnection);
+    return;
+  }
+
+  // The songs which are still being loaded are added to the playlist when they are loaded, it's saved again when that's done, it would be lost if it was deleted before.
+  if (playlist->has_pending_inserts()) {
+    it->wait_connection = QObject::connect(playlist, &Playlist::PendingInsertsFinished, this, [this, id, playlist]() { SaveClosedPlaylist(id, playlist); }, Qt::SingleShotConnection);
     return;
   }
 
@@ -615,7 +646,7 @@ void PlaylistManager::ClosedPlaylistSaved(const int id, const quint64 sequence) 
   // It can have changed after the save was queued, like when songs which were still loading finished loading.
   // A newer save can already be queued behind this notification, the database doesn't have those changes yet, so a new notification is queued behind it.
   // It can also be restoring again, when that failed before, the changes are saved when that's done.
-  if (playlist->is_restoring() || playlist->has_pending_save() || playlist->save_generation() != it->save_generation) {
+  if (playlist->is_restoring() || playlist->has_pending_inserts() || playlist->has_pending_save() || playlist->save_generation() != it->save_generation) {
     SaveClosedPlaylist(id, playlist);
     return;
   }
@@ -633,7 +664,7 @@ void PlaylistManager::DeleteClosedPlaylist(const int id) {
   // It's deleted now, so a restore which finishes later can't save it, the playlist could have been removed and its ID reused by then.
   // When exiting, the playlist being deleted counts as saved, so the removal has to be queued before.
   const ClosedPlaylist closed_playlist = closed_playlists_.take(id);
-  QObject::disconnect(closed_playlist.restore_done_connection);
+  QObject::disconnect(closed_playlist.wait_connection);
   PlaylistLoadingFinished(closed_playlist.playlist);
   delete closed_playlist.playlist;
 
@@ -665,6 +696,16 @@ void PlaylistManager::SetCurrentPlaylist(const int id) {
     // The view can still show another playlist.
     if (playlist_container_->view()->model() == data.p->filter()) {
       data.view_index = playlist_container_->view()->currentIndex();
+      // The selection ranges are kept by their first and last row, which end up at other rows when the rows are sorted, so keep each selected row.
+      data.selected_rows.clear();
+      if (playlist_container_->view()->selectionModel()) {
+        const QItemSelection ranges = playlist_container_->view()->selectionModel()->selection();
+        for (const QItemSelectionRange &range : ranges) {
+          for (int row = range.top(); row <= range.bottom(); ++row) {
+            data.selected_rows << QPersistentModelIndex(range.model()->index(row, 0));
+          }
+        }
+      }
     }
   }
 
@@ -679,7 +720,16 @@ void PlaylistManager::SetActivePlaylist(const int id) {
   Q_ASSERT(playlists_.contains(id));
 
   // Kinda a hack: unset the current item from the old active playlist before setting the new one
-  if (active_ != -1 && active_ != id) active()->set_current_row(-1);
+  if (active_ != -1 && active_ != id) {
+    const bool scrobbled = active()->scrobbled();
+    const qint64 scrobble_point_nanosec = active()->scrobble_point_nanosec();
+    const bool stop_after_playing_song = active()->stop_after_playing_song();
+    active()->set_current_row(-1);
+    // The playing song keeps playing when its playlist is closed, so keep when to scrobble it, and that it was scrobbled, until another song is played.
+    playlists_.value(id).p->SetScrobbleState(scrobbled, scrobble_point_nanosec);
+    // Playback also still stops after it.
+    playlists_.value(id).p->SetStopAfterPlayingSong(stop_after_playing_song);
+  }
 
   active_ = id;
 
@@ -695,6 +745,30 @@ void PlaylistManager::SetActiveToCurrent() {
   if (current_id() != active_id()) {
     SetActivePlaylist(current_id());
   }
+
+}
+
+int PlaylistManager::SetActiveToPlaylistOfIndex(const QModelIndex &idx) {
+
+  if (!idx.isValid()) return -1;
+
+  for (QMap<int, Data>::const_iterator it = playlists_.constBegin(); it != playlists_.constEnd(); ++it) {
+    const Playlist *playlist = it.value().p;
+    int row = -1;
+    if (idx.model() == playlist) {
+      row = idx.row();
+    }
+    else if (idx.model() == playlist->filter()) {
+      row = playlist->filter()->mapToSource(idx).row();
+    }
+    if (row == -1) continue;
+
+    const int id = it.key();
+    if (id != active_id()) SetActivePlaylist(id);
+    return row;
+  }
+
+  return -1;
 
 }
 
@@ -740,7 +814,11 @@ void PlaylistManager::UpdateSummaryText() {
   int selected = 0;
 
   // Get the length of the selected tracks
-  const QItemSelection ranges = playlists_.value(current_id()).selection;
+  // The selection of the view is up to date, also when rows were moved without a selection change.
+  QItemSelection ranges;
+  if (playlist_container_ && playlist_container_->view()->model() == current()->filter() && playlist_container_->view()->selectionModel()) {
+    ranges = playlist_container_->view()->selectionModel()->selection();
+  }
   for (const QItemSelectionRange &range : ranges) {
     if (!range.isValid()) continue;
 
@@ -772,8 +850,12 @@ void PlaylistManager::UpdateSummaryText() {
 }
 
 void PlaylistManager::SelectionChanged(const QItemSelection &selection) {
-  playlists_[current_id()].selection = selection;
+
+  Q_UNUSED(selection)
+
+  // The selection is taken from the view, it's kept when another playlist is shown.
   UpdateSummaryText();
+
 }
 
 void PlaylistManager::UpdateCollectionSongs(const SongList &songs) {
@@ -782,6 +864,7 @@ void PlaylistManager::UpdateCollectionSongs(const SongList &songs) {
 
   // The closed playlists which are kept until they're saved are updated too, they're used again when they're opened before that.
   QList<Playlist*> playlists = GetAllPlaylists();
+  playlists.reserve(playlists.count() + closed_playlists_.count());
   for (const ClosedPlaylist &closed_playlist : std::as_const(closed_playlists_)) {
     playlists << closed_playlist.playlist;
   }
@@ -869,7 +952,7 @@ void PlaylistManager::Open(const int id) {
   if (closed_playlists_.contains(id)) {
     const ClosedPlaylist closed_playlist = closed_playlists_.take(id);
     // It saves its own pending changes now, also when it's restoring.
-    QObject::disconnect(closed_playlist.restore_done_connection);
+    QObject::disconnect(closed_playlist.wait_connection);
     closed_playlist.playlist->setParent(nullptr);
     closed_playlist.playlist->set_closed(false);
     // The playlist could have been moved to another folder while it was closed, that's only stored in the database.
@@ -910,6 +993,16 @@ void PlaylistManager::PlaySmartPlaylist(PlaylistGeneratorPtr generator, bool as_
   }
 
   current()->InsertSmartPlaylist(generator);
+
+}
+
+void PlaylistManager::NewDynamicPlaylist(const QString &name, PlaylistGeneratorPtr generator, const bool play_now, const bool enqueue, const bool enqueue_next) {
+
+  // The smart playlist can be dropped on the playlist view, so wait until the drop is finished before the view is set to the new playlist.
+  QMetaObject::invokeMethod(this, [this, name, generator, play_now, enqueue, enqueue_next]() {
+    if (!New(name)) return;
+    current()->InsertSmartPlaylist(generator, -1, play_now, enqueue, enqueue_next);
+  }, Qt::QueuedConnection);
 
 }
 

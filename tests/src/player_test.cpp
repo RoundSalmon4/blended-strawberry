@@ -615,6 +615,57 @@ TEST_F(PlayerTest, UnPauseWhileNextTrackWithSameUrlIsLoading) {
 
 }
 
+// Regression test: the stream URL preloaded for the next track was kept when other tracks were queued in front of it, and played later, when it could have expired.
+TEST_F(PlayerTest, PreloadedStreamUrlIsNotUsedForLaterTrackChange) {
+
+  const SharedPtr<TestEngine> engine = UseTestEngine();
+  Playlist *playlist = playlist_manager_->active();
+  playlist->Clear();
+  PlaylistItemPtrList items;
+  for (const QString &title : {u"a"_s, u"b"_s, u"c"_s}) {
+    Song song(Song::Source::Tidal);
+    song.Init(title, u"Artist"_s, u"Album"_s, 123);
+    song.set_url(QUrl(u"test:"_s + title));
+    items << PlaylistItem::NewFromSong(song);
+  }
+  playlist->InsertItems(items);
+  PlayTrackLoadingAsynchronously(0);
+  if (HasFatalFailure()) return;
+  LoadSucceeded(QUrl(u"test:a"_s), QUrl(u"https://example.com/a"_s));
+
+  // The URL of the next track is loaded, then another track is queued in front of it, and the track itself after that.
+  TrackAboutToEnd();
+  LoadSucceeded(QUrl(u"test:b"_s), QUrl(u"https://example.com/b1"_s));
+  ASSERT_EQ(QList<QUrl>() << QUrl(u"https://example.com/b1"_s), engine->preloaded_urls);
+  playlist->queue()->ToggleTracks(QModelIndexList() << playlist->index(2, 0) << playlist->index(1, 0));
+  url_handler_.started_urls.clear();
+  TrackEnded();
+  ASSERT_EQ(2, playlist->current_row());
+  EXPECT_EQ(QList<QUrl>() << QUrl(u"test:c"_s), url_handler_.started_urls);
+  LoadSucceeded(QUrl(u"test:c"_s), QUrl(u"https://example.com/c"_s));
+
+  // The URL is loaded again for the track which was postponed.
+  url_handler_.started_urls.clear();
+  TrackAboutToEnd();
+  EXPECT_EQ(QList<QUrl>() << QUrl(u"test:b"_s), url_handler_.started_urls);
+  LoadSucceeded(QUrl(u"test:b"_s), QUrl(u"https://example.com/b2"_s));
+  TrackEnded();
+  EXPECT_EQ(1, playlist->current_row());
+  ASSERT_FALSE(engine->played_urls.isEmpty());
+  EXPECT_EQ(QUrl(u"https://example.com/b2"_s), engine->played_urls.last());
+
+  // The next track has the URL of its earlier playback, and ends before its URL is loaded again, it's played when it's loaded.
+  url_handler_.started_urls.clear();
+  TrackAboutToEnd();
+  EXPECT_EQ(QList<QUrl>() << QUrl(u"test:c"_s), url_handler_.started_urls);
+  TrackEnded();
+  ASSERT_EQ(2, playlist->current_row());
+  EXPECT_EQ(QUrl(u"https://example.com/b2"_s), engine->played_urls.last());
+  LoadSucceeded(QUrl(u"test:c"_s), QUrl(u"https://example.com/c2"_s));
+  EXPECT_EQ(QUrl(u"https://example.com/c2"_s), engine->played_urls.last());
+
+}
+
 // Regression test: pausing while the URL of the current track was loading only paused the previous track, which the engine still plays, so the current track was played when it was loaded, and from the position of the previous track.
 TEST_F(PlayerTest, PauseWhileLoadingStartsTrackPaused) {
 
@@ -1409,6 +1460,209 @@ TEST_F(PlayerTest, SavesPlaybackStatusOnlyForLastPlayedSong) {
   player_->SavePlaybackStatus();
   EXPECT_EQ(EngineBase::State::Empty, saved_state());
   EXPECT_EQ(-1, saved_playlist());
+
+}
+
+// Regression test: when the playlist of the playing song was closed, the scrobble state of another playlist was used for the song, so it was scrobbled too early, or scrobbled again.
+TEST_F(PlayerTest, ClosingPlaylistKeepsScrobbleStateOfPlayingSong) {
+
+  constexpr qint64 kSecond = 1'000'000'000LL;
+
+  UseTestEngine();
+  const auto play_in_new_playlist = [this]() {
+    playlist_manager_->New(u"New"_s);
+    Song song(Song::Source::Stream);
+    song.Init(u"Title"_s, u"Artist"_s, u"Album"_s, 100 * kSecond);
+    song.set_url(QUrl(u"test:long"_s));
+    playlist_manager_->current()->InsertItems(PlaylistItemPtrList() << PlaylistItem::NewFromSong(song));
+    playlist_manager_->SetActivePlaylist(playlist_manager_->current_id());
+    PlayTrackLoadingAsynchronously(0);
+    if (HasFatalFailure()) return;
+    LoadSucceeded(QUrl(u"test:long"_s), QUrl(u"https://example.com/long"_s));
+  };
+
+  for (const bool scrobbled : {false, true}) {
+    SCOPED_TRACE(scrobbled);
+    play_in_new_playlist();
+    if (HasFatalFailure()) return;
+    const int id = playlist_manager_->active_id();
+    EXPECT_FALSE(playlist_manager_->active()->scrobbled());
+    EXPECT_EQ(50 * kSecond, playlist_manager_->active()->scrobble_point_nanosec());
+    playlist_manager_->active()->set_scrobbled(scrobbled);
+
+    ASSERT_TRUE(playlist_manager_->Close(id));
+    ASSERT_NE(id, playlist_manager_->active_id());
+    ASSERT_TRUE(player_->GetCurrentItem());
+    EXPECT_EQ(scrobbled, playlist_manager_->active()->scrobbled());
+    EXPECT_EQ(50 * kSecond, playlist_manager_->active()->scrobble_point_nanosec());
+
+    // The length is still the length of the playing song when seeking.
+    player_->SeekToNanosec(5 * kSecond);
+    EXPECT_EQ(55 * kSecond, playlist_manager_->active()->scrobble_point_nanosec());
+  }
+
+  // Another song starts with its own state.
+  playlist_manager_->active()->set_scrobbled(true);
+  play_in_new_playlist();
+  if (HasFatalFailure()) return;
+  EXPECT_FALSE(playlist_manager_->active()->scrobbled());
+  EXPECT_EQ(50 * kSecond, playlist_manager_->active()->scrobble_point_nanosec());
+
+}
+
+// Regression test: "Stop after this track" was lost when the row of the playing song was removed, or its playlist was closed, and it could not be set again.
+TEST_F(PlayerTest, StopAfterPlayingSongIsKeptWithoutItsRow) {
+
+  UseTestEngine();
+  Playlist *playlist = playlist_manager_->active();
+  playlist->InsertItems(PlaylistItemPtrList() << MakeItem(u"third"_s) << MakeItem(u"fourth"_s));
+  const auto play_first_row = [this, playlist]() {
+    const QUrl url = playlist->item_at(0)->OriginalUrl();
+    PlayTrackLoadingAsynchronously(0);
+    if (HasFatalFailure()) return;
+    LoadSucceeded(url, QUrl(u"https://example.com/"_s + url.path()));
+  };
+
+  // Set before the row is removed.
+  play_first_row();
+  if (HasFatalFailure()) return;
+  player_->StopAfterCurrent();
+  ASSERT_TRUE(playlist->stop_after_current());
+  playlist->removeRow(0);
+  ASSERT_EQ(-1, playlist->current_row());
+  EXPECT_TRUE(playlist->stop_after_current());
+  TrackEnded();
+  EXPECT_EQ(-1, playlist->current_row());
+  EXPECT_EQ(0, playlist->last_played_row());
+  EXPECT_FALSE(playlist->stop_after_current());
+
+  // Set and unset after the row is removed.
+  play_first_row();
+  if (HasFatalFailure()) return;
+  playlist->removeRow(0);
+  ASSERT_EQ(-1, playlist->current_row());
+  player_->StopAfterCurrent();
+  EXPECT_TRUE(playlist->stop_after_current());
+  player_->StopAfterCurrent();
+  EXPECT_FALSE(playlist->stop_after_current());
+  player_->StopAfterCurrent();
+  EXPECT_TRUE(playlist->stop_after_current());
+  TrackEnded();
+  EXPECT_EQ(-1, playlist->current_row());
+
+  // Set before the playlist of the playing song is closed.
+  playlist_manager_->New(u"New"_s);
+  playlist_manager_->current()->InsertItems(PlaylistItemPtrList() << MakeItem(u"fifth"_s));
+  playlist_manager_->SetActivePlaylist(playlist_manager_->current_id());
+  const int id = playlist_manager_->active_id();
+  PlayTrackLoadingAsynchronously(0);
+  if (HasFatalFailure()) return;
+  LoadSucceeded(QUrl(u"test:fifth"_s), QUrl(u"https://example.com/fifth"_s));
+  player_->StopAfterCurrent();
+  ASSERT_TRUE(playlist_manager_->Close(id));
+  ASSERT_EQ(playlist, playlist_manager_->active());
+  ASSERT_EQ(-1, playlist->current_row());
+  EXPECT_TRUE(playlist->stop_after_current());
+
+  // Another song doesn't stop after it.
+  play_first_row();
+  if (HasFatalFailure()) return;
+  EXPECT_FALSE(playlist->stop_after_current());
+
+}
+
+// Regression test: when playback stopped after a song without a row, or because of the one by one repeat mode, another row marked to stop after was unmarked too.
+TEST_F(PlayerTest, StoppingKeepsOtherRowMarkedToStopAfter) {
+
+  UseTestEngine();
+  Playlist *playlist = playlist_manager_->active();
+  playlist->InsertItems(PlaylistItemPtrList() << MakeItem(u"third"_s) << MakeItem(u"fourth"_s));
+  const auto play_row = [this, playlist](const int row) {
+    const QUrl url = playlist->item_at(row)->OriginalUrl();
+    PlayTrackLoadingAsynchronously(row);
+    if (HasFatalFailure()) return;
+    LoadSucceeded(url, QUrl(u"https://example.com/"_s + url.path()));
+  };
+
+  // Stopped after the playing song, which was removed.
+  play_row(0);
+  if (HasFatalFailure()) return;
+  playlist->StopAfter(2);
+  playlist->removeRow(0);
+  player_->StopAfterCurrent();
+  ASSERT_TRUE(playlist->stop_after_current());
+  TrackEnded();
+  ASSERT_EQ(-1, playlist->current_row());
+  play_row(1);
+  if (HasFatalFailure()) return;
+  ASSERT_EQ(u"third"_s, playlist->current_item()->EffectiveMetadata().title());
+  EXPECT_TRUE(playlist->stop_after_current());
+  TrackEnded();
+  ASSERT_EQ(-1, playlist->current_row());
+  EXPECT_FALSE(playlist->stop_after_current());
+
+  // Stopped by the repeat mode.
+  play_row(0);
+  if (HasFatalFailure()) return;
+  playlist->StopAfter(2);
+  sequence_.SetRepeatMode(PlaylistSequence::RepeatMode::OneByOne);
+  TrackEnded();
+  ASSERT_EQ(-1, playlist->current_row());
+  sequence_.SetRepeatMode(PlaylistSequence::RepeatMode::Off);
+  play_row(2);
+  if (HasFatalFailure()) return;
+  EXPECT_TRUE(playlist->stop_after_current());
+
+}
+
+// Regression test: activating a playlist with MPRIS played the song after the last played song, so the last played song was skipped, and playback stopped when it was the last song, or with the one by one repeat mode.
+TEST_F(PlayerTest, ActivatingPlaylistPlaysLastPlayedSong) {
+
+  UseTestEngine();
+  url_handler_.load_asynchronously = true;
+  const int first_id = playlist_manager_->current_id();
+  playlist_manager_->New(u"Second"_s);
+  const int second_id = playlist_manager_->current_id();
+  Playlist *second_playlist = playlist_manager_->playlist(second_id);
+  second_playlist->InsertItems(PlaylistItemPtrList() << MakeItem(u"third"_s) << MakeItem(u"fourth"_s));
+  playlist_manager_->SetCurrentPlaylist(first_id);
+
+  for (const PlaylistSequence::RepeatMode repeat_mode : {PlaylistSequence::RepeatMode::Off, PlaylistSequence::RepeatMode::OneByOne}) {
+    SCOPED_TRACE(static_cast<int>(repeat_mode));
+    playlist_manager_->sequence()->SetRepeatMode(repeat_mode);
+
+    // Nothing was played in the playlist.
+    playlist_manager_->SetActivePlaylist(first_id);
+    second_playlist->reset_last_played();
+    player_->ActivatePlaylist(second_id);
+    EXPECT_EQ(second_id, playlist_manager_->active_id());
+    EXPECT_EQ(0, second_playlist->current_row());
+    ASSERT_TRUE(player_->GetCurrentItem());
+
+    for (const int last_played_row : {0, 1}) {
+      SCOPED_TRACE(last_played_row);
+      player_->PlayAt(last_played_row, false, 0, EngineBase::TrackChangeType::Manual, Playlist::AutoScroll::Never, true);
+      player_->ActivatePlaylist(first_id);
+      EXPECT_EQ(first_id, playlist_manager_->active_id());
+      ASSERT_TRUE(player_->GetCurrentItem());
+      EXPECT_EQ(playlist_manager_->playlist(first_id)->current_item(), player_->GetCurrentItem());
+
+      player_->ActivatePlaylist(second_id);
+      EXPECT_EQ(second_id, playlist_manager_->active_id());
+      EXPECT_EQ(last_played_row, second_playlist->current_row());
+      ASSERT_TRUE(player_->GetCurrentItem());
+      EXPECT_EQ(second_playlist->current_item(), player_->GetCurrentItem());
+    }
+  }
+
+  // The playlist which is shown doesn't change.
+  EXPECT_EQ(first_id, playlist_manager_->current_id());
+
+  // There is nothing to play in an empty playlist.
+  playlist_manager_->New(u"Empty"_s);
+  player_->ActivatePlaylist(playlist_manager_->current_id());
+  EXPECT_EQ(playlist_manager_->current_id(), playlist_manager_->active_id());
+  EXPECT_FALSE(player_->GetCurrentItem());
 
 }
 

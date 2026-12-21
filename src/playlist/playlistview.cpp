@@ -1573,6 +1573,9 @@ Qt::Alignment PlaylistView::column_alignment(int section) const {
 
 void PlaylistView::CopyCurrentSongToClipboard() const {
 
+  // There is no current song after a search without matches, the clipboard is kept then.
+  if (!currentIndex().isValid()) return;
+
   // Get the display text of all visible columns.
   QStringList columns;
 
@@ -1602,8 +1605,16 @@ void PlaylistView::SongChanged(const Song &song) {
 
   song_playing_ = song;
 
-  if (select_track_ && playlist_) {
-    const QModelIndex current_index = playlist_->filter()->mapFromSource(playlist_->index(playlist_->current_row(), 0));
+  if (!playlist_) return;
+
+  // The song also changes when a stream gets a new title or the playing track is edited or started again, the selection is kept then.
+  const QModelIndex playing_track = playlist_->index(playlist_->current_row(), 0);
+  if (!playing_track.isValid() || playing_track_ == playing_track) return;
+  playing_track_ = playing_track;
+
+  // Changing the current index while editing would save the unfinished text, so the playing track is not selected then.
+  if (select_track_ && state() != QAbstractItemView::EditingState) {
+    const QModelIndex current_index = playlist_->filter()->mapFromSource(playing_track);
     if (!current_index.isValid()) return;
     selectionModel()->setCurrentIndex(current_index, QItemSelectionModel::ClearAndSelect|QItemSelectionModel::Rows);
   }
@@ -1613,6 +1624,8 @@ void PlaylistView::SongChanged(const Song &song) {
 void PlaylistView::Playing() {}
 
 void PlaylistView::Stopped() {
+
+  playing_track_ = QPersistentModelIndex();
 
   if (song_playing_ == Song()) return;
   song_playing_ = Song();

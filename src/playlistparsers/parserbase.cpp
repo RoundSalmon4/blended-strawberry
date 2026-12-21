@@ -39,23 +39,94 @@ using namespace Qt::Literals::StringLiterals;
 ParserBase::ParserBase(const SharedPtr<TaggerClient> tagger_client, const SharedPtr<CollectionBackendInterface> collection_backend, QObject *parent)
     : QObject(parent), tagger_client_(tagger_client), collection_backend_(collection_backend), stopped_(false) {}
 
-void ParserBase::LoadSong(const QString &filename_or_url, const qint64 beginning, const int track, const QDir &dir, Song &song, const bool collection_lookup) const {
+QString ParserBase::ResolveLocation(const QString &location) const {
 
-  if (stopped_ || filename_or_url.isEmpty()) {
+  if (base_url_.isEmpty() || location.isEmpty() || HasUrlScheme(location)) return location;
+
+  // Windows paths with a drive or a network share are not relative to the URL.
+  static const QRegularExpression regex_windows_path(u"^([a-z]:[\\\\/]|\\\\\\\\)"_s, QRegularExpression::CaseInsensitiveOption);
+  if (location.contains(regex_windows_path)) return location;
+
+  // The location can be a URL, or a file name which is not encoded, like "100% #1.mp3".
+  QString relative_url = location;
+  static const QRegularExpression regex_percent_not_encoded(u"%(?![0-9a-f]{2})"_s, QRegularExpression::CaseInsensitiveOption);
+  if (relative_url.contains(regex_percent_not_encoded)) {
+    relative_url.replace(u'%', "%25"_L1);
+  }
+  relative_url.replace(u'#', "%23"_L1);
+  // A colon in the first part of the path would be read as the end of a URL scheme.
+  if (!relative_url.startsWith(u'/') && !relative_url.startsWith(u'?')) {
+    relative_url.prepend("./"_L1);
+  }
+
+  return QString::fromLatin1(base_url_.resolved(QUrl(relative_url)).toEncoded());
+
+}
+
+bool ParserBase::HasUrlScheme(const QString &location) {
+
+  static const QRegularExpression regex_url_schema(u"^[a-z]{2,}:"_s, QRegularExpression::CaseInsensitiveOption);
+  return location.contains(regex_url_schema);
+
+}
+
+bool ParserBase::IsUrl(const QString &location, const QDir &dir) {
+
+  if (!HasUrlScheme(location)) return false;
+
+  return location.contains("://"_L1) || !QFileInfo::exists(dir.absoluteFilePath(location));
+
+}
+
+QString ParserBase::AbsoluteFilename(const QString &filename, const QDir &dir) {
+
+#ifdef Q_OS_WIN
+  // QDir::isAbsolutePath() is also true for a path without a drive, like "\Music\01.flac", which would be used on the current drive of the application.
+  const QString path = QDir::fromNativeSeparators(filename);
+  if (path.startsWith(u'/') && !path.startsWith("//"_L1)) {
+    const QString dir_path = dir.absolutePath();
+    // QDir::absoluteFilePath() only handles a drive, not a network share like "//server/share".
+    if (dir_path.startsWith("//"_L1)) {
+      return dir_path.section(u'/', 0, 3) + path;
+    }
+    if (dir_path.length() >= 2 && dir_path.at(0).isLetter() && dir_path.at(1) == u':') {
+      return dir_path.left(2) + path;
+    }
+    // QDir::absoluteFilePath() returns an empty string when the directory has no drive either, then there is no drive to use.
+    return filename;
+  }
+#endif
+
+  return QDir::isAbsolutePath(filename) ? filename : dir.absoluteFilePath(filename);
+
+}
+
+QString ParserBase::LocalFilename(const QString &filename_or_url, const QDir &dir) {
+
+  QString filename = filename_or_url;
+  if (IsUrl(filename_or_url, dir)) {
+    const QUrl url(filename_or_url);
+    if (Song::SourceFromURL(url) != Song::Source::LocalFile) return QString();
+    filename = url.toLocalFile();
+  }
+
+  return AbsoluteFilename(QDir::cleanPath(filename), dir);
+
+}
+
+void ParserBase::LoadSong(const QString &location, const qint64 beginning, const int track, const QDir &dir, Song &song, const bool collection_lookup) const {
+
+  if (stopped_ || location.isEmpty()) {
     return;
   }
 
-  QString filename = filename_or_url;
+  const QString filename_or_url = ResolveLocation(location);
 
-  static const QRegularExpression regex_url_schema(QStringLiteral("^[a-z]{2,}:"), QRegularExpression::CaseInsensitiveOption);
-  if (filename_or_url.contains(regex_url_schema)) {
+  if (IsUrl(filename_or_url, dir)) {
     QUrl url(filename_or_url);
     song.set_source(Song::SourceFromURL(url));
-    if (song.source() == Song::Source::LocalFile) {
-      filename = url.toLocalFile();
-    }
-    else if (song.is_stream()) {
-      url = QUrl::fromUserInput(filename_or_url);
+    if (song.is_stream()) {
+      // QUrl::fromUserInput() is not used, it reads a location like "subsonic:1234" as host and port, and returns "http://subsonic:1234".
       if (url.host() == "open.spotify.com"_L1 && url.path().startsWith("/track/"_L1)) {
         song.set_source(Song::Source::Spotify);
         url.setScheme("spotify"_L1);
@@ -67,20 +138,14 @@ void ParserBase::LoadSong(const QString &filename_or_url, const qint64 beginning
       song.set_valid(true);
       return;
     }
-    else {
+    if (song.source() != Song::Source::LocalFile) {
       qLog(Error) << "Don't know how to handle" << url;
       Q_EMIT Error(tr("Don't know how to handle %1").arg(filename_or_url));
       return;
     }
   }
 
-  filename = QDir::cleanPath(filename);
-
-  // Make the path absolute
-  if (!QDir::isAbsolutePath(filename)) {
-    filename = dir.absoluteFilePath(filename);
-  }
-
+  const QString filename = LocalFilename(filename_or_url, dir);
   const QUrl url = QUrl::fromLocalFile(filename);
 
   // Search the collection
@@ -138,6 +203,19 @@ Song ParserBase::LoadSong(const QString &filename_or_url, const qint64 beginning
 
 }
 
+Song ParserBase::LoadSongOrMissingFile(const QString &location, const int track, const QDir &dir, const bool collection_lookup) const {
+
+  const QString filename_or_url = ResolveLocation(location);
+  Song song = LoadSong(filename_or_url, 0, track, dir, collection_lookup);
+  if (song.url().isEmpty() && !filename_or_url.isEmpty()) {
+    const QString filename = LocalFilename(filename_or_url, dir);
+    if (!filename.isEmpty()) song.InitFromFilePartial(filename, QFileInfo(filename));
+  }
+
+  return song;
+
+}
+
 bool ParserBase::HasLineBreak(const QString &text) {
 
   return text.contains(u'\n') || text.contains(u'\r');
@@ -167,7 +245,8 @@ QString ParserBase::URLOrFilename(const QUrl &url, const QDir &dir, const Playli
     const QString relative = dir.relativeFilePath(filename);
 
     if (!relative.startsWith("../"_L1) || path_type == PlaylistSettings::PathType::Relative) {
-      return relative;
+      // A path like "Tron: Legacy/01.flac" would be read as a URL, so it needs a path in front of it.
+      return HasUrlScheme(relative) ? "./"_L1 + relative : relative;
     }
   }
 

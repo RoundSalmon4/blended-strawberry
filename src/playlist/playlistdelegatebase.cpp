@@ -19,7 +19,11 @@
 
 #include "config.h"
 
+#include <limits>
+
 #include <QApplication>
+#include <QWidget>
+#include <QLineEdit>
 #include <QObject>
 #include <QAbstractItemView>
 #include <QTreeView>
@@ -28,9 +32,13 @@
 #include <QStyle>
 #include <QStyleOptionViewItem>
 #include <QModelIndex>
+#include <QMetaObject>
+#include <QMetaProperty>
 #include <QMetaType>
 #include <QVariant>
+#include <QByteArray>
 #include <QString>
+#include <QTextDocument>
 #include <QLocale>
 #include <QPainter>
 #include <QPoint>
@@ -45,6 +53,11 @@
 #include "playlistdelegatebase.h"
 
 using namespace Qt::Literals::StringLiterals;
+
+namespace {
+// The value an editor was last set to from the model.
+constexpr char kModelValueProperty[] = "model_value";
+}  // namespace
 
 const int PlaylistDelegateBase::kMinHeight = 19;
 
@@ -118,6 +131,24 @@ void PlaylistDelegateBase::paint(QPainter *painter, const QStyleOptionViewItem &
 
 }
 
+void PlaylistDelegateBase::setEditorData(QWidget *editor, const QModelIndex &idx) const {
+
+  // This is also called each time the row is updated while editing, like when playback is paused or the next track starts.
+  // What the user has typed is kept, and when the value is the same, the editor is left alone, so the selected text and the cursor position are kept too.
+  const QByteArray property_name = editor->metaObject()->userProperty().name();
+  const QVariant model_value = editor->property(kModelValueProperty);
+  if (model_value.isValid() && (editor->property(property_name.constData()) != model_value || idx.data(Qt::EditRole) == model_value)) return;
+
+  // A line edit holds 32767 characters by default, a longer value, like a comment with lyrics, would be cut off when the editor is closed.
+  if (QLineEdit *line_edit = qobject_cast<QLineEdit*>(editor)) {
+    line_edit->setMaxLength(std::numeric_limits<int>::max());
+  }
+
+  QueuedItemDelegate::setEditorData(editor, idx);
+  editor->setProperty(kModelValueProperty, editor->property(property_name.constData()));
+
+}
+
 QStyleOptionViewItem PlaylistDelegateBase::Adjusted(const QStyleOptionViewItem &option, const QModelIndex &idx) const {
 
   if (!view_) return option;
@@ -156,6 +187,12 @@ bool PlaylistDelegateBase::helpEvent(QHelpEvent *event, QAbstractItemView *view,
     text.replace("\\n"_L1, "<br />"_L1);
     text.replace("\r\n"_L1, "<br />"_L1);
     text.replace("\n"_L1, "<br />"_L1);
+    // Text without a tag is shown as plain text, with the escaped characters as they are.
+    if (!text.isEmpty()) text = "<qt>"_L1 + text + "</qt>"_L1;
+  }
+  else if (Qt::mightBeRichText(text)) {
+    // The text is never HTML, so show the tags instead of using them.
+    text = "<qt>"_L1 + text.toHtmlEscaped() + "</qt>"_L1;
   }
 
   if (text.isEmpty() || !event) return false;

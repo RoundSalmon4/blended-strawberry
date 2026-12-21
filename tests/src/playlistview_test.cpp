@@ -27,10 +27,13 @@
 #include <QAction>
 #include <QApplication>
 #include <QByteArray>
+#include <QClipboard>
 #include <QCoreApplication>
 #include <QContextMenuEvent>
 #include <QEvent>
 #include <QHeaderView>
+#include <QLineEdit>
+#include <QSpinBox>
 #include <QModelIndex>
 #include <QPersistentModelIndex>
 #include <QWidget>
@@ -46,6 +49,7 @@
 #include <QList>
 #include <QMap>
 #include <QMetaObject>
+#include <QMetaProperty>
 #include <QMimeData>
 #include <QRegion>
 #include <QScrollBar>
@@ -53,10 +57,15 @@
 #include <QString>
 #include <QStyledItemDelegate>
 #include <QStyleOptionViewItem>
+#include <QTextDocument>
 #include <QTest>
 #include <QTimeLine>
+#include <QToolTip>
 #include <QUrl>
 #include <QItemSelectionModel>
+#include <QScopeGuard>
+#include <QStandardPaths>
+#include <QTemporaryDir>
 #include <QItemSelection>
 #include <QStringList>
 #include <QUndoStack>
@@ -66,14 +75,25 @@
 #include "core/song.h"
 #include "constants/appearancesettings.h"
 #include "constants/playlistsettings.h"
+#ifdef HAVE_MOODBAR
+#  include "constants/moodbarsettings.h"
+#  include "includes/shared_ptr.h"
+#  include "moodbar/moodbaritemdelegate.h"
+#  include "moodbar/moodbarloader.h"
+#endif
 #include "covermanager/albumcoverimageresult.h"
 #include "covermanager/albumcoverloaderresult.h"
 #include "playlist/playlist.h"
+#include "playlist/playlistdelegatebase.h"
 #include "playlist/playlistfilter.h"
 #include "playlist/playlistheader.h"
 #include "playlist/playlistview.h"
 
 using namespace Qt::Literals::StringLiterals;
+
+#ifdef HAVE_MOODBAR
+using std::make_shared;
+#endif
 
 namespace {
 
@@ -284,6 +304,90 @@ TEST_F(PlaylistViewTest, RemoveSelectedRemovesFilteredRows) {
 }
 
 }  // namespace
+
+#ifdef HAVE_MOODBAR
+
+// Regression test: the playing row is drawn from a cached image, so it kept the moodbar of the old style when the style was changed.
+TEST_F(PlaylistViewTest, PlayingRowIsPaintedAgainWhenMoodbarStyleChanges) {
+
+  // Counts the rows it paints, without loading moodbars.
+  class CountingMoodbarItemDelegate : public MoodbarItemDelegate {
+   public:
+    using MoodbarItemDelegate::MoodbarItemDelegate;
+    void paint(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &idx) const override {
+      Q_UNUSED(painter)
+      Q_UNUSED(option)
+      painted_rows_ << idx.row();
+    }
+    mutable QList<int> painted_rows_;
+  };
+
+  {
+    Settings s;
+    s.beginGroup(PlaylistSettings::kSettingsGroup);
+    s.setValue(PlaylistSettings::kShowBars, true);
+    s.setValue(PlaylistSettings::kGlowEffect, false);
+    s.endGroup();
+    s.beginGroup(MoodbarSettings::kSettingsGroup);
+    s.setValue(MoodbarSettings::kStyle, static_cast<int>(MoodbarSettings::Style::Normal));
+    s.endGroup();
+  }
+  const auto restore_settings = qScopeGuard([]() { Settings().remove(QLatin1String(MoodbarSettings::kSettingsGroup)); });
+
+  // The moodbar cache is in a temporary directory, the cache location is from XDG_CACHE_HOME on Linux, and from the test location elsewhere.
+  QTemporaryDir cache_dir;
+  ASSERT_TRUE(cache_dir.isValid());
+  const bool had_cache_home = qEnvironmentVariableIsSet("XDG_CACHE_HOME");
+  const QByteArray old_cache_home = qgetenv("XDG_CACHE_HOME");
+  qputenv("XDG_CACHE_HOME", cache_dir.path().toLocal8Bit());
+  QStandardPaths::setTestModeEnabled(true);
+  const auto restore_cache_location = qScopeGuard([had_cache_home, &old_cache_home]() {
+    QStandardPaths::setTestModeEnabled(false);
+    if (had_cache_home) {
+      qputenv("XDG_CACHE_HOME", old_cache_home);
+    }
+    else {
+      qunsetenv("XDG_CACHE_HOME");
+    }
+  });
+  SharedPtr<MoodbarLoader> moodbar_loader = make_shared<MoodbarLoader>();
+
+  Playlist playlist(nullptr, nullptr, nullptr, nullptr, nullptr, 1);
+  playlist.InsertSongs(SongList() << MakeSong(u"First"_s) << MakeSong(u"Second"_s));
+  playlist.set_current_row(0);
+
+  PlaylistView view;
+  CountingMoodbarItemDelegate *delegate = new CountingMoodbarItemDelegate(moodbar_loader, &view, &view);
+  view.setItemDelegateForColumn(static_cast<int>(Playlist::Column::Moodbar), delegate);
+  ShowView(&playlist, &view);
+  if (HasFatalFailure()) return;
+  // The moodbar column is first, so it's not outside of the view.
+  const int moodbar_column = static_cast<int>(Playlist::Column::Moodbar);
+  view.setColumnHidden(moodbar_column, false);
+  view.header()->moveSection(view.header()->visualIndex(moodbar_column), 0);
+  view.setColumnWidth(moodbar_column, 100);
+  view.selectionModel()->clear();
+  ASSERT_TRUE(QTest::qWaitFor([delegate]() { return delegate->painted_rows_.contains(0); }, 5000));
+
+  // The playing row is drawn from the cached image now.
+  delegate->painted_rows_.clear();
+  view.viewport()->repaint();
+  ASSERT_TRUE(delegate->painted_rows_.contains(1));
+  ASSERT_FALSE(delegate->painted_rows_.contains(0));
+
+  delegate->painted_rows_.clear();
+  {
+    Settings s;
+    s.beginGroup(MoodbarSettings::kSettingsGroup);
+    s.setValue(MoodbarSettings::kStyle, static_cast<int>(MoodbarSettings::Style::Happy));
+    s.endGroup();
+  }
+  Q_EMIT moodbar_loader->StyleChanged();
+  EXPECT_TRUE(QTest::qWaitFor([delegate]() { return delegate->painted_rows_.contains(0); }, 2000));
+
+}
+
+#endif  // HAVE_MOODBAR
 
 // Regression test: the current track bar was created when the palette changed, also when the row height wasn't known yet, so the bar was created without pixmaps.
 // When the bar was disabled, the row height was set when the current row was drawn without the bar, so when the bar was enabled, it was drawn with the empty pixmaps.
@@ -552,6 +656,274 @@ TEST_F(PlaylistViewTest, EditedSelectionIsKeptWhenEditedRowIsFilteredOut) {
   EXPECT_EQ(QList<int>() << 1 << 2 << 3, edited_rows);
   EXPECT_FALSE(view.is_committing_edit());
   EXPECT_TRUE(view.edited_selection().isEmpty());
+
+}
+
+// Regression test: when the playing track is selected automatically, and the next song started while editing, the unfinished text was saved, and the selection was already the next song, so the text was also saved for that song when editing from the menu.
+TEST_F(PlaylistViewTest, SongChangeDoesNotEndEditing) {
+
+  Settings s;
+  s.beginGroup(PlaylistSettings::kSettingsGroup);
+  s.setValue(PlaylistSettings::kSelectTrack, true);
+  s.endGroup();
+
+  Playlist playlist(nullptr, nullptr, nullptr, nullptr, nullptr, 1);
+  SongList songs;
+  for (int i = 0; i < 4; ++i) {
+    // The tags of a stream are only changed in the playlist, no file is written.
+    Song song(Song::Source::Stream);
+    song.Init(u"Title"_s, u"Artist"_s, u"Album"_s, 123);
+    song.set_url(QUrl(u"https://example.com/"_s + QString::number(i)));
+    songs << song;
+  }
+  playlist.InsertSongs(songs);
+  PlaylistView view;
+  ShowView(&playlist, &view);
+  if (::testing::Test::HasFatalFailure()) return;
+  ShowOnlyTitleArtistAndLength(&view);
+
+  const auto play = [&playlist, &view](const int row) {
+    playlist.set_current_row(row);
+    QMetaObject::invokeMethod(&view, "SongChanged", Qt::DirectConnection, Q_ARG(Song, playlist.current_item_metadata()));
+  };
+
+  play(2);
+  EXPECT_EQ(2, view.currentIndex().row());
+
+  int finished = 0;
+  QObject::connect(&playlist, &Playlist::EditingFinished, &view, [&finished]() { ++finished; });
+  const QModelIndex idx = playlist.filter()->index(0, static_cast<int>(Playlist::Column::Artist));
+  QWidget *editor = Edit(&view, idx);
+  ASSERT_NE(editor, nullptr);
+  QTest::keyClick(editor, Qt::Key_A, Qt::ControlModifier);
+  QTest::keyClicks(editor, u"Ne"_s);
+
+  play(3);
+  EXPECT_EQ(0, finished);
+  EXPECT_EQ(u"Artist"_s, playlist.item_at(0)->EffectiveMetadata().artist());
+  EXPECT_EQ(idx, view.currentIndex());
+  ASSERT_EQ(editor, view.indexWidget(idx));
+
+  // Editing continues with the text which was already typed.
+  QTest::keyClicks(editor, u"w"_s);
+  QTest::keyClick(editor, Qt::Key_Return);
+  // The delegate finishes editing with the Return key from the event loop.
+  ASSERT_TRUE(QTest::qWaitFor([&finished]() { return finished > 0; }, 5000));
+  EXPECT_EQ(1, finished);
+  EXPECT_EQ(u"New"_s, playlist.item_at(0)->EffectiveMetadata().artist());
+  EXPECT_EQ(u"Artist"_s, playlist.item_at(3)->EffectiveMetadata().artist());
+
+  // The playing track is selected again when not editing.
+  ASSERT_TRUE(QTest::qWaitFor([&view]() { return !IsEditing(&view); }, 5000));
+  play(1);
+  EXPECT_EQ(1, view.currentIndex().row());
+
+}
+
+// Regression test: when the playing track is selected automatically, it was also selected again when only its metadata changed, like the title of a stream, so the selection was lost.
+TEST_F(PlaylistViewTest, MetadataChangeDoesNotSelectPlayingTrackAgain) {
+
+  Settings s;
+  s.beginGroup(PlaylistSettings::kSettingsGroup);
+  s.setValue(PlaylistSettings::kSelectTrack, true);
+  s.endGroup();
+
+  Playlist playlist(nullptr, nullptr, nullptr, nullptr, nullptr, 1);
+  SongList songs;
+  for (int i = 0; i < 4; ++i) {
+    Song song(Song::Source::Stream);
+    song.Init(u"Title"_s, u"Artist"_s, u"Album"_s, 123);
+    song.set_url(QUrl(u"https://example.com/"_s + QString::number(i)));
+    songs << song;
+  }
+  playlist.InsertSongs(songs);
+  PlaylistView view;
+  ShowView(&playlist, &view);
+  if (::testing::Test::HasFatalFailure()) return;
+
+  // This is connected through the playlist manager in the application.
+  int changes = 0;
+  QObject::connect(&playlist, &Playlist::CurrentSongChanged, &view, [&view, &changes](const Song &song) {
+    ++changes;
+    QMetaObject::invokeMethod(&view, "SongChanged", Qt::DirectConnection, Q_ARG(Song, song));
+  });
+  const auto selected_rows = [&view]() {
+    QList<int> rows;
+    const QModelIndexList indexes = view.selectionModel()->selectedRows();
+    for (const QModelIndex &idx : indexes) rows << idx.row();
+    std::sort(rows.begin(), rows.end());
+    return rows;
+  };
+  const auto select_rows = [&view](const int first, const int last) {
+    view.selectionModel()->setCurrentIndex(view.model()->index(first, 0), QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+    view.selectionModel()->select(QItemSelection(view.model()->index(first, 0), view.model()->index(last, 0)), QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+  };
+
+  playlist.set_current_row(0);
+  ASSERT_EQ(1, changes);
+  EXPECT_EQ(QList<int>() << 0, selected_rows());
+
+  // The stream has a new title.
+  select_rows(2, 3);
+  Song song = playlist.current_item_metadata();
+  song.set_title(u"New title"_s);
+  playlist.UpdateItemMetadata(playlist.current_item(), song, true);
+  ASSERT_EQ(2, changes);
+  EXPECT_EQ(QList<int>() << 2 << 3, selected_rows());
+  EXPECT_EQ(2, view.currentIndex().row());
+
+  // The next track is selected.
+  playlist.set_current_row(1);
+  ASSERT_EQ(3, changes);
+  EXPECT_EQ(QList<int>() << 1, selected_rows());
+
+  // The track is started again while it's playing.
+  select_rows(2, 3);
+  playlist.set_current_row(1, Playlist::AutoScroll::Maybe, false, true);
+  ASSERT_EQ(4, changes);
+  EXPECT_EQ(QList<int>() << 2 << 3, selected_rows());
+
+  // The same track is selected when it's played again after it was stopped, which the player does like this.
+  playlist.set_current_row(-1);
+  QMetaObject::invokeMethod(&view, "Stopped", Qt::DirectConnection);
+  EXPECT_EQ(QList<int>() << 2 << 3, selected_rows());
+  playlist.set_current_row(1);
+  ASSERT_EQ(5, changes);
+  EXPECT_EQ(QList<int>() << 1, selected_rows());
+
+}
+
+// Regression test: when the edited row was updated, like when the edited song was paused or the next song started, the editor was set to the old value again, so the text which was typed was lost.
+TEST_F(PlaylistViewTest, RowUpdateKeepsTypedText) {
+
+  Playlist playlist(nullptr, nullptr, nullptr, nullptr, nullptr, 1);
+  SongList songs;
+  for (int i = 0; i < 2; ++i) {
+    // The tags of a stream are only changed in the playlist, no file is written.
+    Song song(Song::Source::Stream);
+    song.Init(u"Title"_s, u"Artist"_s, u"Album"_s, 123);
+    song.set_url(QUrl(u"https://example.com/"_s + QString::number(i)));
+    song.set_track(3);
+    songs << song;
+  }
+  playlist.InsertSongs(songs);
+  PlaylistView view;
+  ShowView(&playlist, &view);
+  if (::testing::Test::HasFatalFailure()) return;
+  ShowOnlyTitleArtistAndLength(&view);
+  view.header()->setSectionHidden(static_cast<int>(Playlist::Column::Track), false);
+  // The base class of the delegates, which are only created by Init().
+  view.setItemDelegate(new PlaylistDelegateBase(&view));
+
+  const QModelIndex artist_index = playlist.filter()->index(0, static_cast<int>(Playlist::Column::Artist));
+  QLineEdit *artist_editor = qobject_cast<QLineEdit*>(Edit(&view, artist_index));
+  ASSERT_NE(artist_editor, nullptr);
+  EXPECT_EQ(u"Artist"_s, artist_editor->text());
+  ASSERT_EQ(u"Artist"_s, artist_editor->selectedText());
+
+  // The text is still selected, so typing replaces it.
+  playlist.set_current_row(0);
+  EXPECT_EQ(u"Artist"_s, artist_editor->selectedText());
+  QTest::keyClicks(artist_editor, u"Ne"_s);
+  playlist.set_current_row(1);
+  EXPECT_EQ(u"Ne"_s, artist_editor->text());
+  QTest::keyClicks(artist_editor, u"w"_s);
+  QTest::keyClick(artist_editor, Qt::Key_Return);
+  // The delegate finishes editing with the Return key from the event loop.
+  ASSERT_TRUE(QTest::qWaitFor([&view]() { return !IsEditing(&view); }, 5000));
+  EXPECT_EQ(u"New"_s, playlist.item_at(0)->EffectiveMetadata().artist());
+
+  // A number is edited with a spin box.
+  QSpinBox *track_editor = qobject_cast<QSpinBox*>(Edit(&view, playlist.filter()->index(0, static_cast<int>(Playlist::Column::Track))));
+  ASSERT_NE(track_editor, nullptr);
+  EXPECT_EQ(3, track_editor->value());
+  track_editor->selectAll();
+  QTest::keyClicks(track_editor, u"1"_s);
+  playlist.set_current_row(0);
+  QTest::keyClicks(track_editor, u"2"_s);
+  EXPECT_EQ(12, track_editor->value());
+  QTest::keyClick(track_editor, Qt::Key_Escape);
+  ASSERT_TRUE(QTest::qWaitFor([&view]() { return !IsEditing(&view); }, 5000));
+
+  // A new value is shown when nothing was typed, but doesn't replace typed text.
+  const int title_column = static_cast<int>(Playlist::Column::Title);
+  QLineEdit *title_editor = qobject_cast<QLineEdit*>(Edit(&view, playlist.filter()->index(0, title_column)));
+  ASSERT_NE(title_editor, nullptr);
+  ASSERT_TRUE(playlist.setData(playlist.index(0, title_column), u"Updated"_s, Qt::EditRole));
+  EXPECT_EQ(u"Updated"_s, title_editor->text());
+  title_editor->selectAll();
+  QTest::keyClicks(title_editor, u"Typed"_s);
+  ASSERT_TRUE(playlist.setData(playlist.index(0, title_column), u"Updated again"_s, Qt::EditRole));
+  EXPECT_EQ(u"Typed"_s, title_editor->text());
+
+}
+
+// Regression test: the tooltip of a comment without a line break showed escaped characters like "&amp;", and tags in the other columns were used as HTML.
+TEST_F(PlaylistViewTest, ToolTipShowsTextAsItIs) {
+
+  const QString long_text = u" is a text which is too long for the column"_s;
+  const QStringList texts = QStringList({ u"Simon & Garfunkel \"quoted\""_s + long_text, u"1 < 2 &amp;"_s + long_text, u"Song <i>live</i>"_s + long_text, u"Plain"_s + long_text });
+
+  Playlist playlist(nullptr, nullptr, nullptr, nullptr, nullptr, 1);
+  SongList songs;
+  for (const QString &text : texts) {
+    Song song(Song::Source::Stream);
+    song.Init(text, u"Artist"_s, u"Album"_s, 123);
+    song.set_url(QUrl(u"https://example.com/"_s + QString::number(songs.count())));
+    song.set_comment(text);
+    songs << song;
+  }
+  songs[3].set_comment(texts[0] + u"\nSecond & last line"_s);
+  playlist.InsertSongs(songs);
+  PlaylistView view;
+  ShowView(&playlist, &view);
+  if (::testing::Test::HasFatalFailure()) return;
+  PlaylistDelegateBase delegate(&view);
+
+  // Returns the text of the tooltip as it's shown.
+  const auto tooltip = [&view, &delegate](const int row, const Playlist::Column column) {
+    const QModelIndex idx = view.model()->index(row, static_cast<int>(column));
+    QToolTip::showText(QPoint(), QString());
+    QHelpEvent event(QEvent::ToolTip, QPoint(10, 10), view.viewport()->mapToGlobal(QPoint(10, 10)));
+    delegate.helpEvent(&event, &view, QStyleOptionViewItem(), idx);
+    const QString text = QToolTip::isVisible() ? QToolTip::text() : QString();
+    if (!Qt::mightBeRichText(text)) return text;
+    QTextDocument document;
+    document.setHtml(text);
+    return document.toPlainText();
+  };
+
+  for (int row = 0; row < songs.count(); ++row) {
+    SCOPED_TRACE(row);
+    EXPECT_EQ(songs[row].title(), tooltip(row, Playlist::Column::Title));
+    EXPECT_EQ(songs[row].comment(), tooltip(row, Playlist::Column::Comment));
+  }
+
+}
+
+// Regression test: the editor held 32767 characters, so a longer comment was cut off when the editor was closed, also without changes.
+TEST_F(PlaylistViewTest, EditorKeepsLongValue) {
+
+  Playlist playlist(nullptr, nullptr, nullptr, nullptr, nullptr, 1);
+  Song song(Song::Source::Stream);
+  song.Init(u"Title"_s, u"Artist"_s, u"Album"_s, 123);
+  song.set_url(QUrl(u"https://example.com/stream"_s));
+  const QString comment(40000, u'x');
+  song.set_comment(comment);
+  playlist.InsertSongs(SongList() << song);
+  PlaylistView view;
+  ShowView(&playlist, &view);
+  if (::testing::Test::HasFatalFailure()) return;
+  PlaylistDelegateBase delegate(&view);
+
+  const QModelIndex idx = view.model()->index(0, static_cast<int>(Playlist::Column::Comment));
+  QWidget *editor = delegate.createEditor(view.viewport(), QStyleOptionViewItem(), idx);
+  ASSERT_TRUE(editor);
+  delegate.setEditorData(editor, idx);
+  EXPECT_EQ(comment, editor->property(editor->metaObject()->userProperty().name()).toString());
+  delegate.setModelData(editor, view.model(), idx);
+  EXPECT_EQ(comment, playlist.item_at(0)->EffectiveMetadata().comment());
+  delete editor;
 
 }
 
@@ -1089,6 +1461,32 @@ class DevicePixelRatioDelegate : public QStyledItemDelegate {
 };
 
 }  // namespace
+
+// Regression test: copying without a current song, like after a search without matches, replaced the clipboard with empty text.
+TEST_F(PlaylistViewTest, CopyWithoutCurrentSongKeepsClipboard) {
+
+  Playlist playlist(nullptr, nullptr, nullptr, nullptr, nullptr, 1);
+  Song song(Song::Source::Stream);
+  song.Init(u"Title"_s, u"Artist"_s, u"Album"_s, 123);
+  song.set_url(QUrl(u"https://example.com/song"_s));
+  playlist.InsertSongs(SongList() << song);
+  PlaylistView view;
+  ShowView(&playlist, &view);
+  if (::testing::Test::HasFatalFailure()) return;
+
+  QClipboard *clipboard = QApplication::clipboard();
+  clipboard->setText(u"Kept"_s);
+  view.selectionModel()->clearCurrentIndex();
+  ASSERT_FALSE(view.currentIndex().isValid());
+  QTest::keyClick(&view, Qt::Key_C, Qt::ControlModifier);
+  EXPECT_EQ(u"Kept"_s, clipboard->text());
+
+  // The current song is copied.
+  view.setCurrentIndex(view.model()->index(0, 0));
+  QTest::keyClick(&view, Qt::Key_C, Qt::ControlModifier);
+  EXPECT_TRUE(clipboard->text().contains(u"Title"_s));
+
+}
 
 // Regression test: the device pixel ratio was only read when the view was created, so the playing row, and all rows while dragging, were blurry after moving the window to a screen with another scale.
 TEST_F(PlaylistViewTest, CachedRowsUseCurrentDevicePixelRatio) {

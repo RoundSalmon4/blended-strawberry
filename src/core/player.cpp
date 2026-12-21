@@ -385,7 +385,10 @@ void Player::HandleLoadResult(const UrlHandler::LoadResult &result) {
 
       Song song;
       if (is_current) song = current_item->EffectiveMetadata();
-      else if (is_next) song = next_item->EffectiveMetadata();
+      else if (is_next) {
+        song = next_item->EffectiveMetadata();
+        preloaded_item_ = next_item;
+      }
 
       bool update = false;
 
@@ -572,6 +575,34 @@ void Player::PlayPlaylist(const QString &playlist_name) {
   PlayPlaylistInternal(EngineBase::TrackChangeType::Manual, Playlist::AutoScroll::Always, playlist_name);
 }
 
+void Player::ActivatePlaylist(const int playlist_id) {
+
+  pause_time_ = QDateTime();
+  play_offset_nanosec_ = 0;
+
+  // An empty playlist doesn't set the current item, but it's still the requested playlist.
+  SkipResumePlayback();
+
+  playlist_manager_->SetActivePlaylist(playlist_id);
+  if (playlist_manager_->active()->rowCount() == 0) {
+    Stop();
+    return;
+  }
+
+  PlayActivePlaylist(EngineBase::TrackChangeType::Manual, Playlist::AutoScroll::Always);
+
+}
+
+void Player::PlayActivePlaylist(const EngineBase::TrackChangeFlags change, const Playlist::AutoScroll autoscroll) {
+
+  int i = playlist_manager_->active()->current_row();
+  if (i == -1) i = playlist_manager_->active()->last_played_row();
+  if (i == -1) i = 0;
+
+  PlayAt(i, false, 0, change, autoscroll, true);
+
+}
+
 void Player::PlayPlaylistInternal(const EngineBase::TrackChangeFlags change, const Playlist::AutoScroll autoscroll, const QString &playlist_name) {
 
   pause_time_ = QDateTime();
@@ -598,11 +629,7 @@ void Player::PlayPlaylistInternal(const EngineBase::TrackChangeFlags change, con
   playlist_manager_->SetCurrentPlaylist(playlist->id());
   if (playlist->rowCount() == 0) return;
 
-  int i = playlist_manager_->active()->current_row();
-  if (i == -1) i = playlist_manager_->active()->last_played_row();
-  if (i == -1) i = 0;
-
-  PlayAt(i, false, 0, change, autoscroll, true);
+  PlayActivePlaylist(change, autoscroll);
 
 }
 
@@ -613,13 +640,21 @@ bool Player::HandleStopAfter(const Playlist::AutoScroll autoscroll) {
   if (!current_item_ && playlist_manager_->active()->current_row() == -1) return false;
 
   if (playlist_manager_->active()->stop_after_current()) {
+    // Only the song which ended is unmarked, a row marked to stop after is kept for when it's played, also when the repeat mode stopped playback, or the playing song has no row.
+    const bool current_row_marked = playlist_manager_->active()->current_row() != -1 && playlist_manager_->active()->stop_after_playing_song();
+
     // Find what the next track would've been, and mark that one as current, so it plays next time the user presses Play.
     const int next_row = playlist_manager_->active()->next_row();
     if (next_row != -1) {
       playlist_manager_->active()->set_current_row(next_row, autoscroll, true);
     }
 
-    playlist_manager_->active()->StopAfter(-1);
+    if (current_row_marked) {
+      playlist_manager_->active()->StopAfter(-1);
+    }
+    else {
+      playlist_manager_->active()->SetStopAfterPlayingSong(false);
+    }
 
     Stop(true);
     return true;
@@ -801,7 +836,17 @@ void Player::Stop(const bool stop_after) {
 }
 
 void Player::StopAfterCurrent() {
-  playlist_manager_->active()->StopAfter(playlist_manager_->active()->current_row());
+
+  Playlist *playlist = playlist_manager_->active();
+
+  // The playing song has no row when it was removed from the playlist, or its playlist was closed.
+  if (playlist->current_row() == -1 && current_item_) {
+    playlist->SetStopAfterPlayingSong(!playlist->stop_after_playing_song());
+    return;
+  }
+
+  playlist->StopAfter(playlist->current_row());
+
 }
 
 bool Player::PreviousWouldRestartTrack() const {
@@ -1017,9 +1062,11 @@ void Player::PlayAt(const int index, const bool pause, const quint64 offset_nano
   }
 
   // A stream URL from an earlier playback of the item can have expired, or contain credentials that are not valid anymore, load it with the URL handler again.
-  // An automatic track change plays the stream URL that was just preloaded.
+  // An automatic track change plays the stream URL that was just preloaded for this item.
+  const bool url_preloaded = change & EngineBase::TrackChangeType::Auto && current_item_ == preloaded_item_;
+  preloaded_item_.reset();
   QUrl url = current_item_->EffectiveUrl();
-  if (!(change & EngineBase::TrackChangeType::Auto) && current_item_->EffectiveMetadata().stream_url_can_expire() && url_handlers_->CanHandle(current_item_->OriginalUrl())) {
+  if (!url_preloaded && current_item_->EffectiveMetadata().stream_url_can_expire() && url_handlers_->CanHandle(current_item_->OriginalUrl())) {
     url = current_item_->OriginalUrl();
   }
 
@@ -1078,7 +1125,8 @@ void Player::SeekToNanosec(const quint64 nanosec) {
   engine_->Seek(static_cast<quint64>(position_nanosec));
 
   qLog(Debug) << "Track seeked to" << position_nanosec << "ns - updating scrobble point";
-  playlist_manager_->active()->UpdateScrobblePoint(position_nanosec);
+  // The playing song is not in the active playlist when its playlist was closed.
+  playlist_manager_->active()->UpdateScrobblePoint(position_nanosec, current_item_ ? current_item_->EffectiveMetadata().length_nanosec() : length_nanosec);
 
   Q_EMIT Seeked(position_nanosec / 1000);
 
@@ -1242,6 +1290,10 @@ void Player::TrackAboutToEnd() {
   if (!has_next_row || !next_item) return;
 
   QUrl url = next_item->EffectiveUrl();
+  // The stream URL can be from an earlier playback, or it was preloaded before other songs were queued in front of it, so it can have expired.
+  if (next_item != preloaded_item_ && next_item->EffectiveMetadata().stream_url_can_expire() && url_handlers_->CanHandle(next_item->OriginalUrl())) {
+    url = next_item->OriginalUrl();
+  }
 
   // Get the actual track URL rather than the stream URL.
   if (url_handlers_->CanHandle(url)) {
@@ -1264,6 +1316,7 @@ void Player::TrackAboutToEnd() {
         Song song = next_item->EffectiveMetadata();
         song.set_stream_url(url);
         next_item->SetStreamMetadata(song);
+        preloaded_item_ = next_item;
         break;
     }
   }
