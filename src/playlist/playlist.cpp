@@ -58,6 +58,9 @@
 #include <QFlags>
 #include <QSettings>
 #include <QTimer>
+#include <QThreadPool>
+#include <QPointer>
+#include <QCoreApplication>
 
 #include "includes/shared_ptr.h"
 #include "core/logging.h"
@@ -125,6 +128,20 @@ constexpr qint64 kMaxScrobblePointNsecs = 240LL * kNsecPerSec;
 
 constexpr int kMaxPlayedIndexes = 100;
 
+// Checking files on a slow or unreachable network share can take long, so the files are checked in a thread of their own, and the threads of the global thread pool, which restores and loads playlists, are not all waiting for the files.
+QThreadPool *FileCheckThreadPool() {
+
+  static QPointer<QThreadPool> thread_pool;
+  if (!thread_pool) {
+    thread_pool = new QThreadPool(QCoreApplication::instance());
+    thread_pool->setObjectName(u"PlaylistFileCheck"_s);
+    thread_pool->setMaxThreadCount(1);
+  }
+
+  return thread_pool;
+
+}
+
 // Maps each item to its first row, like PlaylistItemPtrList::indexOf(), for looking up the rows of many items without scanning the list for each item.
 QHash<const PlaylistItem*, int> FirstRowsOfItems(const PlaylistItemPtrList &items) {
 
@@ -176,6 +193,7 @@ Playlist::Playlist(const SharedPtr<TaskManager> task_manager,
       restoring_(false),
       cancel_restore_(false),
       restore_failed_(false),
+      restore_retry_(false),
       last_played_changed_before_restored_(false),
       scrobbled_(false),
       scrobble_point_(-1),
@@ -1275,6 +1293,7 @@ void Playlist::InsertSmartPlaylist(PlaylistGeneratorPtr generator, const int pos
   // Turn on the dynamic playlist first, so the items generated now are counted as pending for it.
   if (generator->is_dynamic()) {
     TurnOnDynamicPlaylist(generator);
+    ScheduleSave();
   }
 
   PlaylistGeneratorInserter *inserter = nullptr;
@@ -1317,8 +1336,6 @@ void Playlist::TurnOnDynamicPlaylist(PlaylistGeneratorPtr gen) {
   ResetDynamicItemsPending();
   ShuffleModeChanged(PlaylistSequence::ShuffleMode::Off);
   Q_EMIT DynamicModeChanged(true);
-
-  ScheduleSave();
 
 }
 
@@ -2381,6 +2398,7 @@ void Playlist::Save() {
   // Try to restore the saved items again, the changes are kept pending and saved with the restored items.
   if (restore_failed_) {
     StartRestore();
+    restore_retry_ = true;
     return;
   }
 
@@ -2444,6 +2462,7 @@ void Playlist::StartRestore() {
   restoring_ = true;
   cancel_restore_ = false;
   restore_failed_ = false;
+  restore_retry_ = false;
   QFuture<std::optional<PlaylistItemPtrList>> future = QtConcurrent::run([playlist_backend = playlist_backend_, id = id_]() -> std::optional<PlaylistItemPtrList> {
     bool success = false;
     const PlaylistItemPtrList items = playlist_backend->GetPlaylistItems(id, &success);
@@ -2488,6 +2507,10 @@ void Playlist::ItemsLoaded() {
     restoring_ = false;
     restore_failed_ = true;
     DropPendingSort();
+    // Changes made while restoring were not saved, saving them tries to restore the playlist again, but only once, so it's not tried over and over when the saved items can't be read.
+    if (!std::exchange(restore_retry_, false) && (save_all_ || save_last_played_ || !save_item_uuids_.isEmpty())) {
+      timer_save_->start();
+    }
     Q_EMIT RestoreDone();
     return;
   }
@@ -2558,7 +2581,8 @@ void Playlist::ItemsLoaded() {
     timer_save_->start();
   }
 
-  if (playlist.dynamic_type == PlaylistGenerator::Type::Query) {
+  // A dynamic playlist turned on while restoring, like after the first restore failed, is kept, it's saved with the restored items.
+  if (playlist.dynamic_type == PlaylistGenerator::Type::Query && !dynamic_playlist_) {
     PlaylistGeneratorPtr gen = PlaylistGenerator::Create(playlist.dynamic_type);
     if (gen) {
 
@@ -3844,30 +3868,45 @@ void Playlist::InformOfCurrentSongChange(const bool minor) {
 
 void Playlist::InvalidateDeletedSongs() {
 
-  QList<int> invalidated_rows;
-
-  for (int row = 0; row < items_.count(); ++row) {
-    PlaylistItemPtr item = items_.value(row);
-    const Song song = item->EffectiveMetadata();
-
-    if (song.url().isValid() && song.url().isLocalFile()) {
-      const bool exists = QFile::exists(song.url().toLocalFile());
-
+  CheckLocalFiles([this](const QSet<QString> &filenames, const QSet<QString> &missing_filenames) {
+    QList<int> changed_rows;
+    QList<int> restored_rows;
+    for (int row = 0; row < items_.count(); ++row) {
+      PlaylistItemPtr item = items_.value(row);
+      const QUrl url = item->EffectiveMetadata().url();
+      // Songs added while the files were checked are left as they are.
+      if (!url.isLocalFile() || !filenames.contains(url.toLocalFile())) continue;
+      const bool exists = !missing_filenames.contains(url.toLocalFile());
       if (!exists && !item->HasForegroundColor(kInvalidSongPriority)) {
         // Gray out the song if it's not there
         item->SetForegroundColor(kInvalidSongPriority, kInvalidSongColor);
-        invalidated_rows.append(row);  // clazy:exclude=reserve-candidates
+        changed_rows.append(row);
       }
       else if (exists && item->HasForegroundColor(kInvalidSongPriority)) {
         item->RemoveForegroundColor(kInvalidSongPriority);
-        invalidated_rows.append(row);  // clazy:exclude=reserve-candidates
+        changed_rows.append(row);
+        restored_rows.append(row);
       }
     }
-  }
 
-  if (!invalidated_rows.isEmpty()) {
-    ReloadItems(invalidated_rows);
-  }
+    // The rows were already shown when the files were checked, so they're painted again with the new color, rows next to each other together.
+    qsizetype i = 0;
+    while (i < changed_rows.count()) {
+      const int first = changed_rows[i];
+      int last = first;
+      ++i;
+      while (i < changed_rows.count() && changed_rows[i] == last + 1) {
+        last = changed_rows[i];
+        ++i;
+      }
+      Q_EMIT dataChanged(index(first, 0), index(last, ColumnCount - 1), QList<int>() << Qt::ForegroundRole);
+    }
+
+    // The tags of a file which is back can have changed, a missing file can't be read, so it's not reloaded.
+    if (!restored_rows.isEmpty()) {
+      ReloadItems(restored_rows);
+    }
+  });
 
 }
 
@@ -3926,7 +3965,7 @@ void Playlist::RemoveDuplicateSongs() {
 
 }
 
-void Playlist::RemoveUnavailableSongs() {
+void Playlist::CheckLocalFiles(const std::function<void(const QSet<QString> &filenames, const QSet<QString> &missing_filenames)> &finished) {
 
   // Only local files are checked, each file once, since the tracks of a CUE sheet have the same file.
   QSet<QString> filenames;
@@ -3937,7 +3976,7 @@ void Playlist::RemoveUnavailableSongs() {
   if (filenames.isEmpty()) return;
 
   // Checking files on a slow or unreachable network share can take long, so it's not done in the GUI thread.
-  QFuture<QSet<QString>> future = QtConcurrent::run([filenames]() {
+  QFuture<QSet<QString>> future = QtConcurrent::run(FileCheckThreadPool(), [filenames]() {
     QSet<QString> missing_filenames;
     for (const QString &filename : filenames) {
       if (!QFile::exists(filename)) missing_filenames << filename;
@@ -3945,12 +3984,21 @@ void Playlist::RemoveUnavailableSongs() {
     return missing_filenames;
   });
 
+  // The playlist can have changed while the files were checked, so the rows are found again by the function.
   QFutureWatcher<QSet<QString>> *watcher = new QFutureWatcher<QSet<QString>>(this);
-  QObject::connect(watcher, &QFutureWatcher<QSet<QString>>::finished, this, [this, watcher]() {
+  QObject::connect(watcher, &QFutureWatcher<QSet<QString>>::finished, this, [watcher, filenames, finished]() {
     watcher->deleteLater();
-    const QSet<QString> missing_filenames = watcher->result();
+    finished(filenames, watcher->result());
+  });
+  watcher->setFuture(future);
+
+}
+
+void Playlist::RemoveUnavailableSongs() {
+
+  CheckLocalFiles([this](const QSet<QString> &filenames, const QSet<QString> &missing_filenames) {
+    Q_UNUSED(filenames)
     if (missing_filenames.isEmpty()) return;
-    // The playlist can have changed while the files were checked, so the rows are found again.
     QList<int> rows_to_remove;
     for (int row = 0; row < items_.count(); ++row) {
       const QUrl url = items_.value(row)->EffectiveMetadata().url();
@@ -3960,7 +4008,6 @@ void Playlist::RemoveUnavailableSongs() {
     }
     removeRows(rows_to_remove);
   });
-  watcher->setFuture(future);
 
 }
 

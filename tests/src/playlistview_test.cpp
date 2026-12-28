@@ -22,6 +22,9 @@
 #include "gtest_include.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <memory>
+#include <utility>
 
 #include <QAbstractItemView>
 #include <QAction>
@@ -30,6 +33,7 @@
 #include <QClipboard>
 #include <QCoreApplication>
 #include <QContextMenuEvent>
+#include <QDrag>
 #include <QEvent>
 #include <QHeaderView>
 #include <QLineEdit>
@@ -51,6 +55,7 @@
 #include <QMetaObject>
 #include <QMetaProperty>
 #include <QMimeData>
+#include <QRect>
 #include <QRegion>
 #include <QScrollBar>
 #include <QSignalSpy>
@@ -71,8 +76,13 @@
 #include <QUndoStack>
 #include <QtEvents>
 
+#include "includes/shared_ptr.h"
+#include "core/memorydatabase.h"
 #include "core/settings.h"
 #include "core/song.h"
+#include "collection/collectionbackend.h"
+#include "collection/collectionmanager.h"
+#include "collection/collectionplaylistitem.h"
 #include "constants/appearancesettings.h"
 #include "constants/playlistsettings.h"
 #ifdef HAVE_MOODBAR
@@ -1298,6 +1308,222 @@ TEST_F(PlaylistViewTest, GlowStartsAgainWhenEnabled) {
 
 }
 
+// Regression test: clicking the rating of a selected song with Ctrl or Shift to change the selection also rated all the selected songs.
+TEST_F(PlaylistViewTest, ClickingRatingWithCtrlOrShiftDoesNotRateSongs) {
+
+  SharedPtr<MemoryDatabase> database = std::make_shared<MemoryDatabase>(nullptr);
+  SharedPtr<CollectionBackend> collection_backend = std::make_shared<CollectionBackend>();
+  collection_backend->Init(database, nullptr, Song::Source::Collection, QLatin1String(CollectionManager::kSongsTable), QLatin1String(CollectionManager::kDirsTable), QLatin1String(CollectionManager::kSubdirsTable));
+  collection_backend->AddDirectory(u"/music"_s);
+  const CollectionDirectoryList directories = collection_backend->GetAllDirectories();
+  ASSERT_EQ(1, directories.count());
+  SongList songs;
+  for (const QString &title : {u"One"_s, u"Two"_s}) {
+    Song song;
+    song.Init(title, u"Artist"_s, u"Album"_s, 123);
+    song.set_directory_id(directories.constFirst().id);
+    song.set_url(QUrl::fromLocalFile(u"/music/"_s + title + u".flac"_s));
+    song.set_mtime(1);
+    song.set_ctime(1);
+    song.set_filesize(1);
+    songs << song;
+  }
+  collection_backend->AddOrUpdateSongs(songs);
+  PlaylistItemPtrList items;
+  QList<int> ids;
+  for (const Song &song : std::as_const(songs)) {
+    const SongList collection_songs = collection_backend->GetSongsByUrl(song.url());
+    ASSERT_EQ(1, collection_songs.count());
+    Song collection_song = collection_songs.constFirst();
+    collection_song.set_source(Song::Source::Collection);
+    ids << collection_song.id();
+    items << std::make_shared<CollectionPlaylistItem>(collection_song);
+  }
+
+  Playlist playlist(nullptr, nullptr, nullptr, collection_backend, nullptr, 1);
+  playlist.InsertItems(items);
+  PlaylistView view;
+  ShowView(&playlist, &view);
+  if (::testing::Test::HasFatalFailure()) return;
+  const int rating_column = static_cast<int>(Playlist::Column::Rating);
+  view.header()->setSectionHidden(rating_column, false);
+  view.header()->resizeSection(rating_column, 100);
+  // Like in the playlist container.
+  view.setSelectionMode(QAbstractItemView::ExtendedSelection);
+  const QModelIndex rating_index = view.model()->index(0, rating_column);
+  ASSERT_TRUE(rating_index.data(Playlist::Role_CanSetRating).toBool());
+
+  // The mouse is not moved, since the rating delegate is only created by Init().
+  const auto click_last_star = [&view, &rating_index](const Qt::KeyboardModifiers modifiers) {
+    view.selectAll();
+    // Right of the stars is the highest rating.
+    const QRect rect = view.visualRect(rating_index);
+    const QPointF pos(rect.right() - 1, rect.center().y());
+    QMouseEvent press_event(QEvent::MouseButtonPress, pos, view.viewport()->mapToGlobal(pos), Qt::LeftButton, Qt::LeftButton, modifiers);
+    QCoreApplication::sendEvent(view.viewport(), &press_event);
+    QMouseEvent release_event(QEvent::MouseButtonRelease, pos, view.viewport()->mapToGlobal(pos), Qt::LeftButton, Qt::NoButton, modifiers);
+    QCoreApplication::sendEvent(view.viewport(), &release_event);
+    // The ratings are updated from the event loop.
+    QTest::qWait(100);
+  };
+  const auto ratings = [&collection_backend, &ids]() {
+    QList<float> ret;
+    for (const int id : std::as_const(ids)) ret << collection_backend->GetSongById(id).rating();
+    return ret;
+  };
+  const QList<float> unrated = ratings();
+  ASSERT_FALSE(view.visualRect(rating_index).isEmpty());
+
+  for (const Qt::KeyboardModifiers modifiers : {Qt::KeyboardModifiers(Qt::ControlModifier), Qt::KeyboardModifiers(Qt::ShiftModifier)}) {
+    SCOPED_TRACE(static_cast<int>(modifiers));
+    click_last_star(modifiers);
+    EXPECT_EQ(unrated, ratings());
+  }
+
+  // A click without them rates the selected songs.
+  click_last_star(Qt::NoModifier);
+  EXPECT_EQ(QList<float>({1.0F, 1.0F}), ratings());
+
+}
+
+// Regression test: the context menu opened with the keyboard was shown at the current index, which has no rectangle when its column is hidden, so the menu was shown at the top left of the playlist.
+TEST_F(PlaylistViewTest, KeyboardContextMenuIsShownAtRowWhenColumnIsHidden) {
+
+  Playlist playlist(nullptr, nullptr, nullptr, nullptr, nullptr, 1);
+  SongList songs;
+  for (int i = 0; i < 40; ++i) songs << MakeSong(QString::number(i));
+  playlist.InsertSongs(songs);
+  PlaylistView view;
+  ShowView(&playlist, &view);
+  if (::testing::Test::HasFatalFailure()) return;
+  const int hidden_column = view.header()->logicalIndex(1);
+  const int shown_column = view.header()->logicalIndex(0);
+  view.setCurrentIndex(view.model()->index(3, hidden_column));
+  view.header()->setSectionHidden(hidden_column, true);
+  ASSERT_EQ(3, view.currentIndex().row());
+  ASSERT_EQ(hidden_column, view.currentIndex().column());
+
+  QSignalSpy spy(&view, &PlaylistView::ShowPlaylistContextMenu);
+  const QPoint event_pos(5, 5);
+  const auto open_menu = [&view, &spy, &event_pos]() {
+    spy.clear();
+    QContextMenuEvent event(QContextMenuEvent::Keyboard, event_pos, view.viewport()->mapToGlobal(event_pos));
+    QCoreApplication::sendEvent(view.viewport(), &event);
+    return spy.count() == 1 ? view.viewport()->mapFromGlobal(spy.constFirst().constFirst().toPoint()) : QPoint(-1, -1);
+  };
+
+  const QRect row_rect = view.visualRect(view.model()->index(3, shown_column));
+  ASSERT_TRUE(row_rect.isValid());
+  QPoint pos = open_menu();
+  EXPECT_GE(pos.y(), row_rect.top());
+  EXPECT_LE(pos.y(), row_rect.bottom());
+
+  // When the row is scrolled out of view, the menu is shown at the position from the event.
+  view.scrollToBottom();
+  ASSERT_FALSE(view.visualRect(view.model()->index(3, shown_column)).intersects(view.viewport()->rect()));
+  pos = open_menu();
+  EXPECT_EQ(event_pos, pos);
+
+}
+
+// Regression test: typing in the playlist was always sent to the filter, which is not shown when the toolbar is hidden, so typing didn't jump to a matching song either.
+TEST_F(PlaylistViewTest, TypingJumpsToSongWhenFilterIsHidden) {
+
+  Playlist playlist(nullptr, nullptr, nullptr, nullptr, nullptr, 1);
+  SongList songs;
+  for (const QString &title : {u"Apple"_s, u"Banana"_s, u"Cherry"_s}) {
+    Song song(Song::Source::Stream);
+    song.Init(title, u"Artist"_s, u"Album"_s, 123);
+    song.set_url(QUrl(u"https://example.com/"_s + title));
+    songs << song;
+  }
+  playlist.InsertSongs(songs);
+  PlaylistView view;
+  ShowView(&playlist, &view);
+  if (::testing::Test::HasFatalFailure()) return;
+  const int title_column = static_cast<int>(Playlist::Column::Title);
+  QSignalSpy spy(&view, &PlaylistView::FocusOnFilterSignal);
+
+  // The text is typed in the filter when it's shown.
+  view.setCurrentIndex(view.model()->index(0, title_column));
+  QTest::keyClick(&view, Qt::Key_C);
+  EXPECT_EQ(1, spy.count());
+  EXPECT_EQ(0, view.currentIndex().row());
+
+  view.set_filter_shown(false);
+  QTest::keyClick(&view, Qt::Key_C);
+  EXPECT_EQ(1, spy.count());
+  EXPECT_EQ(2, view.currentIndex().row());
+
+}
+
+namespace {
+
+// Starts a drag like the view does when the mouse is moved with the button pressed.
+class DragStartingPlaylistView : public PlaylistView {
+ public:
+  void StartDrag() { startDrag(Qt::CopyAction | Qt::MoveAction); }
+};
+
+}  // namespace
+
+// Regression test: a drag was started also when nothing was selected, like when the pressed row was removed before the drag started, the drag had no data, and was not deleted until the view was deleted.
+TEST_F(PlaylistViewTest, DragWithoutSelectionIsNotStarted) {
+
+  Playlist playlist(nullptr, nullptr, nullptr, nullptr, nullptr, 1);
+  playlist.InsertSongs(SongList() << MakeSong(u"A"_s));
+  DragStartingPlaylistView view;
+  ShowView(&playlist, &view);
+  if (::testing::Test::HasFatalFailure()) return;
+  view.clearSelection();
+  ASSERT_TRUE(view.selectionModel()->selectedIndexes().isEmpty());
+
+  view.StartDrag();
+  QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+  EXPECT_TRUE(view.findChildren<QDrag*>().isEmpty());
+
+}
+
+// Regression test: the glow repainted the rectangle where the playing row was painted last, after a small scroll the rows are moved without painting them, so the glow was painted where the row was before.
+TEST_F(PlaylistViewTest, GlowFollowsPlayingRowAfterScrolling) {
+
+  {
+    Settings s;
+    s.beginGroup(PlaylistSettings::kSettingsGroup);
+    s.setValue(PlaylistSettings::kShowBars, true);
+    s.setValue(PlaylistSettings::kGlowEffect, true);
+    s.endGroup();
+    // Without a background image, the rows are moved without painting them when scrolling.
+    s.beginGroup(AppearanceSettings::kSettingsGroup);
+    s.setValue(AppearanceSettings::kBackgroundImageType, static_cast<int>(AppearanceSettings::BackgroundImageType::None));
+    s.endGroup();
+  }
+  Playlist playlist(nullptr, nullptr, nullptr, nullptr, nullptr, 1);
+  SongList songs;
+  for (int i = 0; i < 40; ++i) songs << MakeSong(QString::number(i));
+  playlist.InsertSongs(songs);
+  playlist.set_current_row(10);
+  PlaylistView view;
+  ShowView(&playlist, &view);
+  if (::testing::Test::HasFatalFailure()) return;
+  view.scrollToTop();
+  ASSERT_TRUE(QMetaObject::invokeMethod(&view, "StartGlowing", Qt::DirectConnection));
+  QTest::qWait(200);
+
+  // Scroll the playing row up by two rows.
+  const int row_height = view.visualRect(view.model()->index(0, 0)).height();
+  ASSERT_GT(row_height, 0);
+  view.verticalScrollBar()->setValue(view.verticalScrollMode() == QAbstractItemView::ScrollPerItem ? 2 : 2 * row_height);
+  QTest::qWait(100);
+
+  PaintedRegion painted;
+  view.viewport()->installEventFilter(&painted);
+  const QPoint position = view.visualRect(view.model()->index(10, 0)).center();
+  ASSERT_TRUE(view.viewport()->rect().contains(position));
+  EXPECT_TRUE(QTest::qWaitFor([&painted, position]() { return painted.region.contains(position); }, 1000));
+
+}
+
 // Regression test: when the background was changed to the album cover in the settings while playing a song without a cover, the default cover was used as the background.
 TEST_F(PlaylistViewTest, DefaultCoverIsNotUsedAsBackground) {
 
@@ -1430,6 +1656,143 @@ TEST_F(PlaylistViewTest, MouseMovesWorkAfterRejectedDrag) {
   QCoreApplication::sendEvent(view.viewport(), &drag_leave_event);
   move_mouse(0);
   EXPECT_EQ(1, spy_entered.count());
+
+}
+
+namespace {
+
+// Counts the rows which are drawn.
+class RowCountingPlaylistView : public PlaylistView {
+ public:
+  int drawn_rows() const { return drawn_rows_; }
+  void reset_drawn_rows() { drawn_rows_ = 0; }
+
+ protected:
+  void drawRow(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &idx) const override {
+    ++drawn_rows_;
+    PlaylistView::drawRow(painter, option, idx);
+  }
+
+ private:
+  mutable int drawn_rows_ = 0;
+};
+
+}  // namespace
+
+// Regression test: while dragging, the rows were drawn from the cache, and then the base class drew all of them again each time the drop indicator moved.
+TEST_F(PlaylistViewTest, DragOverPlaylistDrawsRowsFromCache) {
+
+  // The rating delegate is only created by Init(), it's not used when the rating is locked.
+  {
+    Settings s;
+    s.beginGroup(PlaylistSettings::kSettingsGroup);
+    s.setValue(PlaylistSettings::kRatingLocked, true);
+    s.endGroup();
+  }
+  Playlist playlist(nullptr, nullptr, nullptr, nullptr, nullptr, 1);
+  playlist.InsertSongs(SongList() << MakeSong(u"A"_s) << MakeSong(u"B"_s));
+  RowCountingPlaylistView view;
+  ShowView(&playlist, &view);
+  if (::testing::Test::HasFatalFailure()) return;
+  view.setDragDropMode(QAbstractItemView::DragDrop);
+
+  // Dragging below the last row shows the drop indicator below it.
+  const QRect last_row_rect = view.visualRect(view.model()->index(1, 0));
+  ASSERT_TRUE(last_row_rect.isValid());
+  const int drop_pos = last_row_rect.bottom() + 1;
+#if QT_VERSION >= QT_VERSION_CHECK(6, 12, 0)
+  const QPointF pos(view.viewport()->width() / 2, drop_pos + 50);
+#else
+  const QPoint pos(view.viewport()->width() / 2, drop_pos + 50);
+#endif
+  QMimeData mimedata;
+  mimedata.setUrls(QList<QUrl>() << QUrl(u"https://example.com/song"_s));
+  QDragEnterEvent drag_enter_event(pos, Qt::CopyAction, &mimedata, Qt::LeftButton, Qt::NoModifier);
+  QCoreApplication::sendEvent(view.viewport(), &drag_enter_event);
+  ASSERT_TRUE(drag_enter_event.isAccepted());
+  QDragMoveEvent drag_move_event(pos, Qt::CopyAction, &mimedata, Qt::LeftButton, Qt::NoModifier);
+  QCoreApplication::sendEvent(view.viewport(), &drag_move_event);
+
+  // The first paint draws the rows in the cache, the next paint only draws the cache and the drop indicator.
+  view.reset_drawn_rows();
+  view.viewport()->repaint();
+  EXPECT_EQ(2, view.drawn_rows());
+  view.reset_drawn_rows();
+  const QImage image = view.viewport()->grab().toImage();
+  ASSERT_FALSE(image.isNull());
+  EXPECT_EQ(0, view.drawn_rows());
+
+  // The drop indicator is still drawn.
+  const QColor line_color = QApplication::palette().color(QPalette::Highlight);
+  const QColor color = image.pixelColor(image.width() / 2, static_cast<int>(drop_pos * image.devicePixelRatio()));
+  EXPECT_LE(std::abs(line_color.red() - color.red()) + std::abs(line_color.green() - color.green()) + std::abs(line_color.blue() - color.blue()), 30) << color.name().toStdString();
+
+  QDragLeaveEvent drag_leave_event;
+  QCoreApplication::sendEvent(view.viewport(), &drag_leave_event);
+
+}
+
+// Regression test: the y position of the drop indicator was taken from the column in the first position, a hidden column has no rectangle, so the drop indicator was always drawn at the top.
+TEST_F(PlaylistViewTest, DropIndicatorIsDrawnAtRowWhenFirstColumnIsHidden) {
+
+  // The rating delegate is only created by Init(), it's not used when the rating is locked.
+  {
+    Settings s;
+    s.beginGroup(PlaylistSettings::kSettingsGroup);
+    s.setValue(PlaylistSettings::kRatingLocked, true);
+    s.endGroup();
+  }
+  Playlist playlist(nullptr, nullptr, nullptr, nullptr, nullptr, 1);
+  playlist.InsertSongs(SongList() << MakeSong(u"A"_s) << MakeSong(u"B"_s) << MakeSong(u"C"_s));
+  PlaylistView view;
+  ShowView(&playlist, &view);
+  if (::testing::Test::HasFatalFailure()) return;
+  view.setDragDropMode(QAbstractItemView::DragDrop);
+  view.header()->setSectionHidden(view.header()->logicalIndex(0), true);
+  const int shown_column = view.header()->logicalIndex(1);
+  ASSERT_FALSE(view.header()->isSectionHidden(shown_column));
+
+  QMimeData mimedata;
+  mimedata.setUrls(QList<QUrl>() << QUrl(u"https://example.com/song"_s));
+  const auto drag_to = [&view, &mimedata](const int y) {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 12, 0)
+    const QPointF pos(view.viewport()->width() / 2, y);
+#else
+    const QPoint pos(view.viewport()->width() / 2, y);
+#endif
+    QDragMoveEvent drag_move_event(pos, Qt::CopyAction, &mimedata, Qt::LeftButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(view.viewport(), &drag_move_event);
+    return view.viewport()->grab().toImage();
+  };
+  const QColor line_color = QApplication::palette().color(QPalette::Highlight);
+  const auto is_line = [&line_color](const QImage &image, const int y) {
+    const QColor color = image.pixelColor(image.width() / 2, static_cast<int>(y * image.devicePixelRatio()));
+    return std::abs(line_color.red() - color.red()) + std::abs(line_color.green() - color.green()) + std::abs(line_color.blue() - color.blue()) <= 30;
+  };
+
+#if QT_VERSION >= QT_VERSION_CHECK(6, 12, 0)
+  const QPointF enter_pos(view.viewport()->width() / 2, 1);
+#else
+  const QPoint enter_pos(view.viewport()->width() / 2, 1);
+#endif
+  QDragEnterEvent drag_enter_event(enter_pos, Qt::CopyAction, &mimedata, Qt::LeftButton, Qt::NoModifier);
+  QCoreApplication::sendEvent(view.viewport(), &drag_enter_event);
+  ASSERT_TRUE(drag_enter_event.isAccepted());
+
+  // Above the second row.
+  const QRect second_row_rect = view.visualRect(view.model()->index(1, shown_column));
+  ASSERT_TRUE(second_row_rect.isValid());
+  QImage image = drag_to(second_row_rect.top() + 1);
+  EXPECT_TRUE(is_line(image, second_row_rect.top()));
+
+  // Below the last row.
+  const QRect last_row_rect = view.visualRect(view.model()->index(2, shown_column));
+  ASSERT_TRUE(last_row_rect.isValid());
+  image = drag_to(last_row_rect.bottom() + 50);
+  EXPECT_TRUE(is_line(image, last_row_rect.bottom() + 1));
+
+  QDragLeaveEvent drag_leave_event;
+  QCoreApplication::sendEvent(view.viewport(), &drag_leave_event);
 
 }
 

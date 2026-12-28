@@ -3065,6 +3065,91 @@ TEST_F(PlaylistManagerTest, ExitingWithFailedRestoreKeepsSavedItems) {
 
 }
 
+// Regression test: changes made while a playlist was restoring were lost when that restore failed, since the save was not started again, so closing the playlist or exiting did not save them.
+TEST_F(PlaylistManagerTest, ChangesMadeWhileRestoreFailsAreSaved) {
+
+  enum class Action {
+    Close,
+    Exit,
+    ExitWhileRestoring,
+    StillFails,
+  };
+
+  for (const Action action : {Action::Close, Action::Exit, Action::ExitWhileRestoring, Action::StillFails}) {
+    SCOPED_TRACE(static_cast<int>(action));
+    int id = -1;
+    AddPlaylistWithFailedRestore(id);
+    if (HasFatalFailure()) return;
+
+    // It's closed and opened again, so it's restored again, from the start, rather than retried by saving it.
+    QPointer<Playlist> playlist = playlist_manager_->playlist(id);
+    ASSERT_TRUE(playlist_manager_->Close(id));
+    ASSERT_TRUE(QTest::qWaitFor([&playlist]() { return playlist.isNull(); }, 5000));
+
+    // The threads of the thread pool are kept busy, so the restore doesn't run until the changes are made.
+    QThreadPool *thread_pool = QThreadPool::globalInstance();
+    const int thread_count = thread_pool->maxThreadCount();
+    QSemaphore started;
+    QSemaphore release;
+    const auto release_guard = qScopeGuard([&release, thread_count]() { release.release(thread_count); });
+    for (int i = 0; i < thread_count; ++i) {
+      thread_pool->start([&started, &release]() {
+        started.release();
+        release.acquire();
+      });
+    }
+    ASSERT_TRUE(started.tryAcquire(thread_count, 5000));
+
+    playlist_manager_->SetCurrentOrOpen(id);
+    playlist = playlist_manager_->playlist(id);
+    ASSERT_FALSE(playlist.isNull());
+    ASSERT_TRUE(playlist->is_restoring());
+    QSignalSpy restore_done_spy(playlist.data(), &Playlist::RestoreDone);
+    playlist->InsertItems(PlaylistItemPtrList() << MakeStreamItem(u"Added"_s));
+    // Like when the save timer ran out while restoring.
+    playlist->SavePending();
+
+    QSignalSpy saved_spy(&*playlist_manager_, &PlaylistManager::PendingPlaylistsSaved);
+    if (action == Action::ExitWhileRestoring) {
+      // The saved items can be read again when the restore is tried again.
+      QObject::connect(playlist, &Playlist::RestoreDone, playlist, [this]() { SetPlaylistItemsReadable(true); }, Qt::SingleShotConnection);
+      playlist_manager_->SavePendingPlaylistsAsync();
+    }
+    release.release(thread_count);
+    ASSERT_TRUE(QTest::qWaitFor([&restore_done_spy]() { return restore_done_spy.count() >= 1; }, 5000));
+
+    switch (action) {
+      case Action::Close:
+        SetPlaylistItemsReadable(true);
+        ASSERT_TRUE(playlist_manager_->Close(id));
+        EXPECT_TRUE(QTest::qWaitFor([&playlist]() { return playlist.isNull(); }, 5000));
+        EXPECT_EQ(QStringList() << u"Saved"_s << u"Added"_s, SavedTitles(id));
+        break;
+      case Action::Exit:
+        SetPlaylistItemsReadable(true);
+        playlist_manager_->SavePendingPlaylistsAsync();
+        [[fallthrough]];
+      case Action::ExitWhileRestoring:
+        EXPECT_TRUE(QTest::qWaitFor([&saved_spy]() { return saved_spy.count() == 1; }, 5000));
+        QCoreApplication::processEvents();
+        EXPECT_EQ(QStringList() << u"Saved"_s << u"Added"_s, SavedTitles(id));
+        break;
+      case Action::StillFails:
+        // It's restored again once, and not over and over when that fails too.
+        EXPECT_TRUE(QTest::qWaitFor([&restore_done_spy]() { return restore_done_spy.count() == 2; }, 5000));
+        EXPECT_FALSE(playlist->is_restoring());
+        EXPECT_FALSE(playlist->has_pending_save());
+        QTest::qWait(1200);
+        EXPECT_EQ(2, restore_done_spy.count());
+        SetPlaylistItemsReadable(true);
+        EXPECT_EQ(QStringList() << u"Saved"_s, SavedTitles(id));
+        break;
+    }
+    RestartPlaylistManager();
+  }
+
+}
+
 // Clearing a playlist which could not be restored removes the saved songs, like for any other playlist.
 TEST_F(PlaylistManagerTest, ClearingPlaylistWithFailedRestoreRemovesSavedItems) {
 
@@ -3179,6 +3264,99 @@ TEST_F(PlaylistManagerTest, RestoringKeepsNewerLastPlayed) {
     EXPECT_EQ(expected_titles, SavedTitles(id));
     EXPECT_EQ(expected_last_played, playlist_backend_->GetPlaylist(id).last_played);
   }
+
+}
+
+// Regression test: when a dynamic playlist was turned on after the first restore failed, the saved dynamic playlist replaced it when the playlist was restored again.
+TEST_F(PlaylistManagerTest, RestoreKeepsDynamicPlaylistTurnedOnAfterFailedRestore) {
+
+  class StreamGenerator : public PlaylistGenerator {
+   public:
+    Type type() const override { return Type::Query; }
+    void Load(const QByteArray &data) override { Q_UNUSED(data); }
+    QByteArray Save() const override { return QByteArray("turned on"); }
+    bool is_dynamic() const override { return true; }
+    PlaylistItemPtrList Generate() override { return PlaylistItemPtrList() << MakeStreamItem(u"Generated"_s); }
+  };
+
+  WaitForOpenPlaylistsRestored();
+  playlist_manager_->New(u"Dynamic"_s);
+  const int id = playlist_manager_->current_id();
+  WaitForOpenPlaylistsRestored();
+  playlist_manager_->current()->SavePending();
+  QCoreApplication::processEvents();
+
+  // The saved dynamic playlist.
+  PlaylistItemSaveDataList items_save_data;
+  items_save_data << MakeStreamItem(u"Saved"_s)->CreateSaveData();
+  PlaylistGeneratorPtr saved_generator = make_shared<PlaylistQueryGenerator>();
+  saved_generator->set_collection_backend(collection_backend_);
+  playlist_backend_->SavePlaylist(id, items_save_data, 0, saved_generator);
+  const QByteArray saved_dynamic_data = playlist_backend_->GetPlaylist(id).dynamic_data;
+  ASSERT_NE(QByteArray("turned on"), saved_dynamic_data);
+
+  RestartWithFailedRestore();
+  Playlist *playlist = playlist_manager_->playlist(id);
+  ASSERT_NE(nullptr, playlist);
+  ASSERT_FALSE(playlist->is_dynamic());
+
+  // Saving the dynamic playlist turned on now restores the playlist again.
+  playlist->InsertSmartPlaylist(make_shared<StreamGenerator>());
+  ASSERT_TRUE(playlist->is_dynamic());
+  SetPlaylistItemsReadable(true);
+  playlist->SavePending();
+  ASSERT_TRUE(QTest::qWaitFor([playlist]() { return !playlist->has_unrestored_items(); }, 5000));
+  ASSERT_TRUE(playlist->is_dynamic());
+
+  // The changes made while restoring are saved with the restored items.
+  playlist->SavePending();
+  EXPECT_TRUE(QTest::qWaitFor([this, id]() { return playlist_backend_->GetPlaylist(id).dynamic_data == QByteArray("turned on"); }, 5000));
+
+}
+
+// Regression test: turning on the restored dynamic playlist scheduled a save, so all the items of a dynamic playlist were saved again each time it was restored.
+TEST_F(PlaylistManagerTest, RestoringDynamicPlaylistDoesNotSaveIt) {
+
+  class StreamGenerator : public PlaylistGenerator {
+   public:
+    Type type() const override { return Type::Query; }
+    void Load(const QByteArray &data) override { Q_UNUSED(data); }
+    QByteArray Save() const override { return QByteArray(); }
+    bool is_dynamic() const override { return true; }
+    PlaylistItemPtrList Generate() override { return PlaylistItemPtrList() << MakeStreamItem(u"Generated"_s); }
+  };
+
+  WaitForOpenPlaylistsRestored();
+  playlist_manager_->New(u"Dynamic"_s);
+  const int id = playlist_manager_->current_id();
+  WaitForOpenPlaylistsRestored();
+  playlist_manager_->current()->SavePending();
+  QCoreApplication::processEvents();
+
+  PlaylistItemSaveDataList items_save_data;
+  for (const QString &title : {u"One"_s, u"Two"_s}) items_save_data << MakeStreamItem(title)->CreateSaveData();
+  PlaylistGeneratorPtr generator = make_shared<PlaylistQueryGenerator>();
+  generator->set_collection_backend(collection_backend_);
+  playlist_backend_->SavePlaylist(id, items_save_data, 0, generator);
+
+  RestartPlaylistManager();
+  Playlist *playlist = playlist_manager_->playlist(id);
+  ASSERT_NE(nullptr, playlist);
+  ASSERT_TRUE(QTest::qWaitFor([playlist]() { return !playlist->has_unrestored_items(); }, 5000));
+  ASSERT_TRUE(playlist->is_dynamic());
+  ASSERT_EQ(2, playlist->rowCount(QModelIndex()));
+  EXPECT_FALSE(playlist->has_pending_save());
+
+  // Turning on a dynamic playlist is still saved.
+  playlist_manager_->New(u"Other"_s);
+  WaitForOpenPlaylistsRestored();
+  Playlist *other_playlist = playlist_manager_->current();
+  ASSERT_NE(playlist, other_playlist);
+  other_playlist->SavePending();
+  ASSERT_FALSE(other_playlist->has_pending_save());
+  other_playlist->InsertSmartPlaylist(make_shared<StreamGenerator>());
+  EXPECT_TRUE(other_playlist->is_dynamic());
+  EXPECT_TRUE(other_playlist->has_pending_save());
 
 }
 

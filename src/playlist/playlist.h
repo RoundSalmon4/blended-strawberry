@@ -25,6 +25,7 @@
 #include "config.h"
 
 #include <optional>
+#include <functional>
 
 #include <QtGlobal>
 #include <QObject>
@@ -499,8 +500,10 @@ class Playlist : public QAbstractListModel {
   // Fills the future of a dynamic playlist again when all the items left to play were removed.
   void FillDynamicFutureAfterRemoval(const int old_future_length);
 
-  // Grays out and reloads all deleted songs in all playlists. Also, "ungreys" those songs which were once deleted but now got restored somehow.
+  // Grays out the songs whose file is missing, and "ungreys" and reloads the songs whose file is back.
   void InvalidateDeletedSongs();
+  // Checks in another thread which local files of the songs are missing, and calls the function with the checked and the missing file names in the GUI thread.
+  void CheckLocalFiles(const std::function<void(const QSet<QString> &filenames, const QSet<QString> &missing_filenames)> &finished);
 
   void ClearCollectionItems();
 
@@ -605,6 +608,8 @@ class Playlist : public QAbstractListModel {
   bool cancel_restore_;
   // The saved items could not be read from the database, the playlist is not saved until they are, since that would delete them.
   bool restore_failed_;
+  // The restore was started again by saving, after it failed before, it's not tried again by itself when it fails too.
+  bool restore_retry_;
   // A song was played, or the last played song was reset, before the saved items were restored, it's newer than the saved last played song.
   bool last_played_changed_before_restored_;
 

@@ -102,6 +102,8 @@ class PlaylistView : public QTreeView {
   void SetPlaylist(Playlist *playlist);
   void RemoveSelected();
 
+  void set_filter_shown(const bool filter_shown) { filter_shown_ = filter_shown; }
+
   // True while an edit is written to the playlist.
   bool is_committing_edit() const { return committing_edit_; }
   // The rows of the playlist which were selected when the edit being written was finished.
@@ -218,6 +220,7 @@ class PlaylistView : public QTreeView {
   QList<int> GetEditableColumns(const int row);
   QModelIndex NextEditableIndex(const QModelIndex &current);
   QModelIndex PrevEditableIndex(const QModelIndex &current);
+  int FirstShownColumn() const;
 
   void RepositionDynamicControls();
 
@@ -307,6 +310,7 @@ class PlaylistView : public QTreeView {
   QByteArray header_state_;
   ColumnAlignmentMap column_alignment_;
   bool rating_locked_;
+  bool filter_shown_;
 
   QPersistentModelIndex edited_index_;
   bool committing_edit_;

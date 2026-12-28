@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <functional>
 #include <memory>
+#include <utility>
 
 #include "gtest_include.h"
 
@@ -54,6 +55,7 @@
 #include <QIODevice>
 #include <QSet>
 #include <QUuid>
+#include <QFile>
 #include <QFont>
 #include <QSignalSpy>
 #include <QTest>
@@ -70,6 +72,8 @@
 #include <QElapsedTimer>
 #include <QMap>
 #include <QSemaphore>
+#include <QThreadPool>
+#include <QScopeGuard>
 #include <QAtomicInt>
 
 using ::testing::Return;
@@ -2733,6 +2737,117 @@ TEST_F(PlaylistTest, RemoveUnavailableSongsChecksFilesInAnotherThread) {
     titles << playlist_.item_at(row)->EffectiveMetadata().title();
   }
   EXPECT_EQ(QStringList({u"Added"_s, u"Existing"_s, u"Stream"_s}), titles);
+
+}
+
+// Regression test: graying out missing songs when the playlist was restored checked the files in the GUI thread, so the window froze while files on a slow network share were checked.
+TEST_F(PlaylistTest, InvalidateDeletedSongsChecksFilesInAnotherThread) {
+
+  QTemporaryDir temp_dir;
+  ASSERT_TRUE(temp_dir.isValid());
+  const QString existing_filename = temp_dir.filePath(u"existing.flac"_s);
+  {
+    QFile file(existing_filename);
+    ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+  }
+  const auto make_song = [](const QString &title, const QUrl &url) {
+    Song song;
+    song.Init(title, u"Artist"_s, u"Album"_s, 123);
+    song.set_url(url);
+    return song;
+  };
+  const QUrl missing_url = QUrl::fromLocalFile(temp_dir.filePath(u"missing.flac"_s));
+  playlist_.InsertSongs(SongList() << make_song(u"Existing"_s, QUrl::fromLocalFile(existing_filename)) << make_song(u"Missing"_s, missing_url) << make_song(u"Stream"_s, QUrl(u"https://example.com/stream"_s)));
+  ASSERT_EQ(3, playlist_.rowCount());
+  const auto greyed_out = [this](const QString &title) {
+    for (int row = 0; row < playlist_.rowCount(); ++row) {
+      if (TitleAt(playlist_, row) == title) return playlist_.data(playlist_.index(row, 0), Qt::ForegroundRole).isValid();
+    }
+    return false;
+  };
+
+  InvalidateDeletedSongs();
+  EXPECT_FALSE(greyed_out(u"Missing"_s));
+
+  // The rows are found again when the files were checked, the file of a song added in the meantime is checked the next time.
+  playlist_.InsertSongs(SongList() << make_song(u"Added"_s, QUrl::fromLocalFile(temp_dir.filePath(u"added.flac"_s))), 0);
+  ASSERT_TRUE(QTest::qWaitFor([&greyed_out]() { return greyed_out(u"Missing"_s); }, 10000));
+  EXPECT_FALSE(greyed_out(u"Added"_s));
+  EXPECT_FALSE(greyed_out(u"Existing"_s));
+  EXPECT_FALSE(greyed_out(u"Stream"_s));
+
+}
+
+// Regression test: the files were checked in the global thread pool, so with several playlists on an unreachable network share, its threads were all waiting for the files, and restoring or loading playlists waited too.
+TEST_F(PlaylistTest, FilesAreCheckedWhileGlobalThreadPoolIsBusy) {
+
+  QTemporaryDir temp_dir;
+  ASSERT_TRUE(temp_dir.isValid());
+  Song song;
+  song.Init(u"Missing"_s, u"Artist"_s, u"Album"_s, 123);
+  song.set_url(QUrl::fromLocalFile(temp_dir.filePath(u"missing.flac"_s)));
+  Song other_song;
+  other_song.Init(u"Other"_s, u"Artist"_s, u"Album"_s, 123);
+  other_song.set_url(QUrl::fromLocalFile(temp_dir.filePath(u"other.flac"_s)));
+  playlist_.InsertSongs(SongList() << song << other_song);
+
+  // Keep the threads of the global thread pool busy, like checks of files on an unreachable share.
+  QThreadPool *thread_pool = QThreadPool::globalInstance();
+  const SharedPtr<QSemaphore> semaphore = std::make_shared<QSemaphore>();
+  const int thread_count = thread_pool->maxThreadCount();
+  for (int i = 0; i < thread_count; ++i) thread_pool->start([semaphore]() { semaphore->acquire(); });
+  const QScopeGuard release_threads([semaphore, thread_count]() { semaphore->release(thread_count); });
+
+  InvalidateDeletedSongs();
+  EXPECT_TRUE(QTest::qWaitFor([this]() { return playlist_.data(playlist_.index(0, 0), Qt::ForegroundRole).isValid(); }, 5000));
+
+  playlist_.RemoveUnavailableSongs();
+  EXPECT_TRUE(QTest::qWaitFor([this]() { return playlist_.rowCount() == 0; }, 5000));
+
+}
+
+// Regression test: since the files are checked in another thread, the rows were already shown, and changing their color didn't paint them again.
+TEST_F(PlaylistTest, InvalidateDeletedSongsPaintsChangedRowsAgain) {
+
+  QTemporaryDir temp_dir;
+  ASSERT_TRUE(temp_dir.isValid());
+  const QString filename = temp_dir.filePath(u"missing.flac"_s);
+  Song song;
+  song.Init(u"Missing"_s, u"Artist"_s, u"Album"_s, 123);
+  song.set_url(QUrl::fromLocalFile(filename));
+  Song stream_song;
+  stream_song.Init(u"Stream"_s, u"Artist"_s, u"Album"_s, 123);
+  stream_song.set_url(QUrl(u"https://example.com/stream"_s));
+  playlist_.InsertSongs(SongList() << stream_song << song);
+  ASSERT_EQ(2, playlist_.rowCount());
+
+  QSignalSpy spy(&playlist_, &Playlist::dataChanged);
+  const auto row_painted_again = [&spy]() {
+    for (const QList<QVariant> &arguments : std::as_const(spy)) {
+      const QModelIndex top_left = arguments.value(0).toModelIndex();
+      const QModelIndex bottom_right = arguments.value(1).toModelIndex();
+      const QList<int> roles = arguments.value(2).value<QList<int>>();
+      if (top_left.row() <= 1 && bottom_right.row() >= 1 && top_left.column() == 0 && bottom_right.column() == Playlist::ColumnCount - 1 && (roles.isEmpty() || roles.contains(Qt::ForegroundRole))) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const auto greyed_out = [this]() { return playlist_.data(playlist_.index(1, 0), Qt::ForegroundRole).isValid(); };
+
+  InvalidateDeletedSongs();
+  ASSERT_TRUE(QTest::qWaitFor(greyed_out, 10000));
+  EXPECT_TRUE(row_painted_again());
+
+  // The file is back.
+  {
+    QFile file(filename);
+    ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+  }
+  spy.clear();
+  InvalidateDeletedSongs();
+  ASSERT_TRUE(QTest::qWaitFor([&greyed_out]() { return !greyed_out(); }, 10000));
+  EXPECT_TRUE(row_painted_again());
 
 }
 
@@ -5433,12 +5548,16 @@ TEST_F(PlaylistTest, ReloadKeepsCueTracks) {
   const QString moved_filename = resource.fileName() + u".moved"_s;
   ASSERT_TRUE(QFile::rename(resource.fileName(), moved_filename));
   InvalidateDeletedSongs();
+  // The files are checked in another thread.
+  const auto greyed_out = [this]() { return playlist_.data(playlist_.index(2, 0), Qt::ForegroundRole).isValid(); };
+  ASSERT_TRUE(WaitFor(greyed_out));
   ASSERT_TRUE(QFile::rename(moved_filename, resource.fileName()));
   Song new_file_song = file_song;
   new_file_song.set_title(u"New file title"_s);
   ASSERT_TRUE(WriteAndReadFile(tagger_client_, resource.fileName(), new_file_song).is_valid());
   InvalidateDeletedSongs();
   EXPECT_TRUE(WaitFor([this]() { return TitleAt(playlist_, 2) == u"New file title"_s; }));
+  EXPECT_FALSE(greyed_out());
   expect_cue_tracks_kept();
 
 }

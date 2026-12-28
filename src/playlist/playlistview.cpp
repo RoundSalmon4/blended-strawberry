@@ -149,6 +149,7 @@ PlaylistView::PlaylistView(QWidget *parent)
       drag_over_(false),
       column_alignment_(DefaultColumnAlignment()),
       rating_locked_(false),
+      filter_shown_(true),
       committing_edit_(false),
       inserting_playlist_rows_(false),
       dynamic_controls_(new DynamicPlaylistControls(this)),
@@ -598,7 +599,7 @@ void PlaylistView::drawRow(QPainter *painter, const QStyleOptionViewItem &option
     if (bars_enabled_) {
 
       const_cast<PlaylistView*>(this)->last_current_item_ = idx;
-      const_cast<PlaylistView*>(this)->last_glow_rect_ = opt.rect;
+      const_cast<PlaylistView*>(this)->last_glow_rect_ = opt.rect.translated(horizontalOffset(), verticalOffset());
 
       int step = glow_intensity_step_;
       if (step >= kGlowIntensitySteps) {
@@ -726,7 +727,7 @@ void PlaylistView::timerEvent(QTimerEvent *event) {
 void PlaylistView::GlowIntensityChanged() {
   glow_intensity_step_ = (glow_intensity_step_ + 1) % (kGlowIntensitySteps * 2);
 
-  viewport()->update(last_glow_rect_);
+  viewport()->update(last_glow_rect_.translated(-horizontalOffset(), -verticalOffset()));
 }
 
 void PlaylistView::StopGlowing() {
@@ -797,13 +798,26 @@ void PlaylistView::keyPressEvent(QKeyEvent *event) {
     Q_EMIT SeekForward();
     event->accept();
   }
-  else if (event->modifiers() == Qt::NoModifier && ((event->key() >= Qt::Key_Exclam && event->key() <= Qt::Key_Z) || event->key() == Qt::Key_Backspace || event->key() == Qt::Key_Escape)) {
+  else if (filter_shown_ && event->modifiers() == Qt::NoModifier && ((event->key() >= Qt::Key_Exclam && event->key() <= Qt::Key_Z) || event->key() == Qt::Key_Backspace || event->key() == Qt::Key_Escape)) {
     Q_EMIT FocusOnFilterSignal(event);
     event->accept();
   }
   else {
     QTreeView::keyPressEvent(event);
   }
+
+}
+
+int PlaylistView::FirstShownColumn() const {
+
+  for (int visual_index = 0; visual_index < header_->count(); ++visual_index) {
+    const int logical_index = header_->logicalIndex(visual_index);
+    if (!header_->isSectionHidden(logical_index)) {
+      return logical_index;
+    }
+  }
+
+  return header_->logicalIndex(0);
 
 }
 
@@ -814,7 +828,15 @@ void PlaylistView::contextMenuEvent(QContextMenuEvent *e) {
   if (e->reason() == QContextMenuEvent::Keyboard) {
     index = currentIndex();
     if (index.isValid()) {
-      global_pos = viewport()->mapToGlobal(visualRect(index).center());
+      // The column of the current index can be hidden, then the menu is shown at the row.
+      QRect rect = visualRect(index);
+      if (rect.isEmpty()) {
+        rect = visualRect(index.sibling(index.row(), FirstShownColumn()));
+      }
+      // The menu is shown at the position from the event when the row is scrolled out of view.
+      if (rect.intersects(viewport()->rect())) {
+        global_pos = viewport()->mapToGlobal(rect.center());
+      }
     }
   }
   else {
@@ -1024,7 +1046,8 @@ void PlaylistView::mousePressEvent(QMouseEvent *event) {
         player_->Next();
         break;
       case Qt::LeftButton:{
-        if (idx.data(Playlist::Role_CanSetRating).toBool() && !rating_locked_) {
+        // Clicking with Ctrl or Shift changes the selection, the songs are not rated.
+        if (idx.data(Playlist::Role_CanSetRating).toBool() && !rating_locked_ && !(event->modifiers() & (Qt::ControlModifier | Qt::ShiftModifier))) {
           // Calculate which star was clicked
           float new_rating = RatingPainter::RatingForPos(event->pos(), visualRect(idx));
           if (selectedIndexes().contains(idx)) {
@@ -1241,7 +1264,7 @@ void PlaylistView::paintEvent(QPaintEvent *event) {
     return;
   }
 
-  const int first_column = header_->logicalIndex(0);
+  const int first_column = FirstShownColumn();
 
   // Find the y position of the drop indicator
   QModelIndex drop_index = model()->index(drop_indicator_row_, first_column);
@@ -1287,8 +1310,6 @@ void PlaylistView::paintEvent(QPaintEvent *event) {
   QPen line_pen(line_color, kDropIndicatorWidth);
   p.setPen(line_pen);
   p.drawLine(QPoint(0, drop_pos), QPoint(width(), drop_pos));
-
-  QTreeView::paintEvent(event);
 
 }
 
@@ -1811,8 +1832,13 @@ void PlaylistView::RatingHoverOut() {
 
 void PlaylistView::startDrag(const Qt::DropActions drop_actions) {
 
+  const QModelIndexList indexes = selectedIndexes();
+  if (indexes.isEmpty()) return;
+  QMimeData *mimedata = model()->mimeData(indexes);
+  if (!mimedata) return;
+
   QDrag *drag = new QDrag(this);
-  drag->setMimeData(model()->mimeData(selectedIndexes()));
+  drag->setMimeData(mimedata);
   drag->exec(drop_actions, Qt::CopyAction);
 
 }
