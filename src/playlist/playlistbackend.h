@@ -24,6 +24,8 @@
 
 #include "config.h"
 
+#include <functional>
+
 #include <QObject>
 #include <QMutex>
 #include <QHash>
@@ -79,11 +81,20 @@ class PlaylistBackend : public QObject {
   // An error reading the playlist can't be told from a playlist without items, or one which doesn't exist, by the result, so success is set to false on errors.
   PlaylistBackend::Playlist GetPlaylist(const int id, bool *success = nullptr);
 
+  // Reads the items, and the CUE sheets of the CUE tracks, see ReadPlaylistItems() and RestoreCueData().
   PlaylistItemPtrList GetPlaylistItems(const int playlist_id, bool *success = nullptr);
+  // Reads the items from the database only, without reading the CUE sheets, which can be on a slow or unreachable network share.
+  PlaylistItemPtrList ReadPlaylistItems(const int playlist_id, bool *success = nullptr);
+  static bool HasCueData(const PlaylistItemPtrList &playlist_items);
+  // Applies the metadata of the CUE sheets to the CUE tracks.
+  // When is_canceled returns true, it stops before the next item, then the items after it are not restored.
+  void RestoreCueData(PlaylistItemPtrList &playlist_items, const std::function<bool()> &is_canceled = nullptr);
   SongList GetPlaylistSongs(const int playlist_id, bool *success = nullptr);
-  // Gets the songs after the saves which are queued before it, and before a removal which is queued after it.
-  // The future has no result if the songs could not be read, or if the backend exits before they are read.
-  QFuture<SongList> GetPlaylistSongsAsync(const int playlist_id);
+  // The songs of the items, without the collection songs which were deleted from the collection.
+  static SongList SongsFromItems(const PlaylistItemPtrList &playlist_items);
+  // Reads the items like ReadPlaylistItems(), after the saves which are queued before it, and before a removal which is queued after it.
+  // The future has no result if the items could not be read, or if the backend exits before they are read.
+  QFuture<PlaylistItemPtrList> ReadPlaylistItemsAsync(const int playlist_id);
 
   // Saves the order of the open playlists, and marks the closed playlists as closed, other playlists are not changed.
   void SetPlaylistOrder(const QList<int> &ids, const QList<int> &closed_ids);
@@ -124,8 +135,9 @@ class PlaylistBackend : public QObject {
 
   static QString PlaylistItemsQuery();
   static PlaylistItemPtr NewPlaylistItemFromQuery(const SqlRow &row);
-  void RestoreCueData(PlaylistItemPtrList &playlist_items);
   PlaylistItemPtr RestoreCueData(PlaylistItemPtr item, SharedPtr<NewSongFromQueryState> state);
+  // Closes the database connection of the current thread when it's a concurrent thread, since the connection is unique to the thread.
+  void CloseInConcurrentThread();
 
   enum GetPlaylistsFlags {
     GetPlaylists_OpenInUi = 1,

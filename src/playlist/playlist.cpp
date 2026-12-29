@@ -36,6 +36,7 @@
 #include <QtConcurrentRun>
 #include <QFuture>
 #include <QFutureWatcher>
+#include <QPromise>
 #include <QIODevice>
 #include <QDataStream>
 #include <QBuffer>
@@ -128,19 +129,7 @@ constexpr qint64 kMaxScrobblePointNsecs = 240LL * kNsecPerSec;
 
 constexpr int kMaxPlayedIndexes = 100;
 
-// Checking files on a slow or unreachable network share can take long, so the files are checked in a thread of their own, and the threads of the global thread pool, which restores and loads playlists, are not all waiting for the files.
-QThreadPool *FileCheckThreadPool() {
-
-  static QPointer<QThreadPool> thread_pool;
-  if (!thread_pool) {
-    thread_pool = new QThreadPool(QCoreApplication::instance());
-    thread_pool->setObjectName(u"PlaylistFileCheck"_s);
-    thread_pool->setMaxThreadCount(1);
-  }
-
-  return thread_pool;
-
-}
+constexpr int kFileThreadCount = 4;
 
 // Maps each item to its first row, like PlaylistItemPtrList::indexOf(), for looking up the rows of many items without scanning the list for each item.
 QHash<const PlaylistItem*, int> FirstRowsOfItems(const PlaylistItemPtrList &items) {
@@ -200,6 +189,7 @@ Playlist::Playlist(const SharedPtr<TaskManager> task_manager,
       dynamic_items_pending_(0),
       dynamic_items_queued_(0),
       pending_inserts_(0),
+      file_tasks_cancelled_(false),
       dynamic_generation_(0),
       auto_sort_(false),
       is_sorted_(false),
@@ -732,8 +722,7 @@ int Playlist::NextVirtualIndex(int i, const bool ignore_repeat_track) const {
 
   const PlaylistSequence::RepeatMode repeat_mode = RepeatMode();
   // When nothing was played there is no album to stay on, so the first item is next.
-  const bool has_play_position_item = current_item_index_.isValid() || is_stopped_at_last_played() || !removed_current_item_uuid_.isNull();
-  const bool album_only = has_play_position_item && (repeat_mode == PlaylistSequence::RepeatMode::Album || ShuffleMode() == PlaylistSequence::ShuffleMode::InsideAlbum);
+  const bool album_only = has_play_position_item() && (repeat_mode == PlaylistSequence::RepeatMode::Album || ShuffleMode() == PlaylistSequence::ShuffleMode::InsideAlbum);
 
   // This one's easy - if we have to repeat the current track then just return i
   // Without a current item, i is the position before the removed current item, so there is nothing to repeat.
@@ -778,7 +767,8 @@ int Playlist::NextVirtualIndex(int i, const bool ignore_repeat_track) const {
 int Playlist::PreviousVirtualIndex(int i, const bool ignore_repeat_track) const {
 
   const PlaylistSequence::RepeatMode repeat_mode = RepeatMode();
-  const bool album_only = repeat_mode == PlaylistSequence::RepeatMode::Album || ShuffleMode() == PlaylistSequence::ShuffleMode::InsideAlbum;
+  // When nothing was played there is no album to stay on, so the last item is previous when repeating.
+  const bool album_only = has_play_position_item() && (repeat_mode == PlaylistSequence::RepeatMode::Album || ShuffleMode() == PlaylistSequence::ShuffleMode::InsideAlbum);
 
   // This one's easy - if we have to repeat the current track then just return i
   // Without a current item, i is the position before the removed current item, so there is nothing to repeat.
@@ -910,12 +900,19 @@ int Playlist::previous_row(const bool ignore_repeat_track) const {
 
 int Playlist::take_previous_row(const bool ignore_repeat_track) {
 
+  int row = -1;
   while (!played_indexes_.isEmpty()) {
     const QPersistentModelIndex idx = played_indexes_.takeLast();
-    if (idx.isValid() && idx != current_item_index_) return idx.row();
+    if (idx.isValid() && idx != current_item_index_) {
+      row = idx.row();
+      break;
+    }
   }
+  if (row == -1) row = previous_row(ignore_repeat_track);
 
-  return previous_row(ignore_repeat_track);
+  previous_item_index_ = row == -1 ? QPersistentModelIndex() : QPersistentModelIndex(index(row, 0));
+
+  return row;
 
 }
 
@@ -924,6 +921,9 @@ void Playlist::set_current_row(const int i, const AutoScroll autoscroll, const b
   const QPersistentModelIndex old_current_item_index = current_item_index_;
   QPersistentModelIndex new_current_item_index;
   if (i != -1) new_current_item_index = QPersistentModelIndex(index(i, 0, QModelIndex()));
+
+  const bool is_previous_item = previous_item_index_.isValid() && previous_item_index_ == new_current_item_index;
+  previous_item_index_ = QPersistentModelIndex();
 
   if (new_current_item_index != current_item_index_) ClearStreamMetadata();
 
@@ -945,9 +945,17 @@ void Playlist::set_current_row(const int i, const AutoScroll autoscroll, const b
   removed_current_item_uuid_ = QUuid();
   stop_after_playing_song_ = false;
 
-  // If the given item is the first in the queue, remove it from the queue
-  if (current_item_index_.isValid() && current_item_index_.row() == queue_->PeekNext()) {
-    queue_->TakeNext();
+  // The item is played, so it's removed from the queue, also when it's not the first in the queue, otherwise it would be played again when it's next in the queue.
+  if (current_item_index_.isValid()) {
+    const int queue_row = queue_->PositionOf(current_item_index_);
+    if (queue_row == 0) {
+      queue_->TakeNext();
+    }
+    // When the playing item is played again, like when it's restarted or repeated, it was queued to be played again later, so it stays in the queue.
+    else if (queue_row > 0 && current_item_index_ != old_current_item_index) {
+      QList<int> queue_rows = QList<int>() << queue_row;
+      queue_->Remove(queue_rows);
+    }
   }
 
   if (current_item_index_ == old_current_item_index && !force_inform) {
@@ -1033,7 +1041,9 @@ void Playlist::set_current_row(const int i, const AutoScroll autoscroll, const b
   if (dynamic_playlist_ && current_item_index_.isValid()) {
 
     // When advancing to a track after the history, also when the playlist was stopped, or the current item was removed.
-    if (i >= dynamic_history_length()) {
+    // A track in the history, other than the last played track, is also moved, otherwise the history after it would be played again as the future.
+    // A track played with Previous is not moved, then the history ends at it, so Previous goes further back in the history, and Next plays the track after it again.
+    if (i >= dynamic_history_length() || (i < dynamic_history_length() - 1 && !is_previous_item)) {
       // Move the new item one position ahead of the last item in the history.
       MoveItemWithoutUndo(current_item_index_.row(), dynamic_history_length());
 
@@ -1214,7 +1224,11 @@ bool Playlist::InsertMimeData(const QMimeData *data, const Qt::DropAction action
 
     if (source_playlist == this) {
       // Dragged from this playlist - rearrange the items
+      // When nothing is moved, there is nothing to undo, and an undo command would remove the commands which can be redone.
+      if (RowsStayInPlace(source_rows, row)) return true;
+      const int old_dynamic_future_length = dynamic_future_length();
       undo_stack_->push(new PlaylistUndoCommandMoveItems(this, source_rows, row));
+      FillEmptyDynamicFuture(old_dynamic_future_length);
     }
     else {
       // Drag from a different playlist
@@ -1231,7 +1245,7 @@ bool Playlist::InsertMimeData(const QMimeData *data, const Qt::DropAction action
       if (action == Qt::MoveAction) {
         const int old_dynamic_future_length = source_playlist->dynamic_future_length();
         source_playlist->undo_stack()->push(new PlaylistUndoCommandRemoveItems(source_playlist, source_rows));
-        source_playlist->FillDynamicFutureAfterRemoval(old_dynamic_future_length);
+        source_playlist->FillEmptyDynamicFuture(old_dynamic_future_length);
       }
     }
   }
@@ -1336,6 +1350,16 @@ void Playlist::TurnOnDynamicPlaylist(PlaylistGeneratorPtr gen) {
   ResetDynamicItemsPending();
   ShuffleModeChanged(PlaylistSequence::ShuffleMode::Off);
   Q_EMIT DynamicModeChanged(true);
+
+}
+
+bool Playlist::RowsStayInPlace(const QList<int> &source_rows, const int pos) const {
+
+  const int first = source_rows.first();
+  const int last = source_rows.last();
+  if (last - first + 1 != static_cast<int>(source_rows.count())) return false;
+
+  return pos < 0 ? last == static_cast<int>(items_.count()) - 1 : pos >= first && pos <= last + 1;
 
 }
 
@@ -1741,7 +1765,7 @@ void Playlist::InsertSongs(const SongList &songs, const int pos, const bool play
 
 void Playlist::LoadMissingMetadata(const PlaylistItemPtrList &items) {
 
-  if (!task_manager_ || !tagger_client_ || !collection_backend_) return;
+  if (!task_manager_ || !tagger_client_ || !collection_backend_ || file_tasks_cancelled_) return;
 
   SongList songs;
   QSet<QUuid> uuids;
@@ -1897,6 +1921,7 @@ void Playlist::UpdateItems(SongList songs, const QSet<QUuid> &uuids) {
   const PlaylistItemPtr old_current_item = current_item();
   const Song old_current_metadata = current_item_metadata();
   bool current_item_updated = false;
+  QList<QUuid> updated_uuids;
 
   // The items which are done, so items in the playlist are not looked up again for the undo commands.
   QSet<const PlaylistItem*> checked_items;
@@ -1915,6 +1940,7 @@ void Playlist::UpdateItems(SongList songs, const QSet<QUuid> &uuids) {
     }
 
     if (item == old_current_item) current_item_updated = true;
+    updated_uuids << item->uuid();
 
     const PlaylistItemPtr new_item = update_item(item, song);
     if (!new_item) {
@@ -1922,8 +1948,11 @@ void Playlist::UpdateItems(SongList songs, const QSet<QUuid> &uuids) {
       continue;
     }
 
+    // The new item can be from another source, so the old item is removed with its own ID and source.
+    const int old_song_id = item->EffectiveMetadata().id();
+    const int old_song_source_id = item->EffectiveMetadata().source_id();
+    if (old_song_id != -1) collection_items_[old_song_source_id].remove(old_song_id, item);
     if (song.is_linked_collection_song()) {
-      if (collection_items_[song.source_id()].contains(song.id(), item)) collection_items_[song.source_id()].remove(song.id(), item);
       collection_items_[song.source_id()].insert(song.id(), new_item);
     }
     items_by_uuid_.remove(item->uuid());
@@ -1969,6 +1998,11 @@ void Playlist::UpdateItems(SongList songs, const QSet<QUuid> &uuids) {
     }
   }
 
+  // The songs were added without their tags, so MPRIS clients which got them with the filename as title need the loaded metadata.
+  for (const QUuid &uuid : std::as_const(updated_uuids)) {
+    Q_EMIT PlaylistItemMetadataChanged(id_, uuid);
+  }
+
   // The new metadata of the playing item must be shown, like when it's changed, and if the item was replaced, the player must use the new item.
   const PlaylistItemPtr new_current_item = current_item();
   if (current_item_updated && new_current_item) {
@@ -1995,15 +2029,21 @@ QMimeData *Playlist::mimeData(const QModelIndexList &indexes) const {
   // We only want one index per row, but we can't just take column 0 because the user might have hidden it.
   const int first_column = indexes.first().column();
 
-  QList<QUrl> urls;
-  QList<int> rows;
   QModelIndexList row_indexes;
   for (const QModelIndex &idx : indexes) {
-    if (idx.column() != first_column) continue;
+    if (idx.column() == first_column) row_indexes << idx;
+  }
 
+  // The indexes are in the order they were selected, other programs should get the songs in the order of the playlist.
+  std::sort(row_indexes.begin(), row_indexes.end());
+
+  QList<QUrl> urls;
+  QList<int> rows;
+  urls.reserve(row_indexes.count());
+  rows.reserve(row_indexes.count());
+  for (const QModelIndex &idx : std::as_const(row_indexes)) {
     urls << items_[idx.row()]->OriginalUrl();
     rows << idx.row();
-    row_indexes << idx;
   }
 
   QBuffer buffer;
@@ -2288,7 +2328,8 @@ void Playlist::ReOrderWithoutUndo(const PlaylistItemPtrList &new_items) {
   if (current_item_index_.isValid()) {
     current_virtual_index_ = static_cast<int>(virtual_items_.indexOf(current_item_index_.row()));
   }
-  else if (ShuffleMode() == PlaylistSequence::ShuffleMode::Off && current_virtual_index_ >= 0) {
+  // The position is -1 also when the current item was removed from the first row.
+  else if (ShuffleMode() == PlaylistSequence::ShuffleMode::Off && !old_items.isEmpty() && (current_virtual_index_ >= 0 || !removed_current_item_uuid_.isNull())) {
     // The current item was removed, so continue with the same next item, or after the previous item when there is no next item.
     const int next_row = current_virtual_index_ + 1;
     if (next_row < old_items.count()) {
@@ -2375,6 +2416,12 @@ void Playlist::ScheduleSaveItem(const PlaylistItemPtr &item) {
 bool Playlist::has_pending_save() const {
 
   return timer_save_->isActive();
+
+}
+
+bool Playlist::has_unsaved_changes() const {
+
+  return save_all_ || save_last_played_ || !save_item_uuids_.isEmpty() || pending_sort_.has_value();
 
 }
 
@@ -2465,12 +2512,44 @@ void Playlist::StartRestore() {
   restore_retry_ = false;
   QFuture<std::optional<PlaylistItemPtrList>> future = QtConcurrent::run([playlist_backend = playlist_backend_, id = id_]() -> std::optional<PlaylistItemPtrList> {
     bool success = false;
-    const PlaylistItemPtrList items = playlist_backend->GetPlaylistItems(id, &success);
+    const PlaylistItemPtrList items = playlist_backend->ReadPlaylistItems(id, &success);
     if (!success) return std::nullopt;
     return items;
   });
   QFutureWatcher<std::optional<PlaylistItemPtrList>> *watcher = new QFutureWatcher<std::optional<PlaylistItemPtrList>>(this);
-  QObject::connect(watcher, &QFutureWatcher<std::optional<PlaylistItemPtrList>>::finished, this, &Playlist::ItemsLoaded);
+  QObject::connect(watcher, &QFutureWatcher<std::optional<PlaylistItemPtrList>>::finished, this, [this, watcher]() {
+    watcher->deleteLater();
+    const std::optional<PlaylistItemPtrList> loaded_items = watcher->result();
+    if (cancel_restore_ || !loaded_items.has_value() || !PlaylistBackend::HasCueData(loaded_items.value())) {
+      ItemsLoaded(loaded_items);
+      return;
+    }
+    // Exiting doesn't wait for the CUE sheets when there is nothing to save, the playlist is then not restored, so the saved items are kept.
+    if (file_tasks_cancelled_ && !has_unsaved_changes()) {
+      ItemsLoaded(std::nullopt);
+      return;
+    }
+    // The CUE sheets are read in the file threads, since they can be on a slow or unreachable network share.
+    // When it's cancelled while it's running, like when the playlist is deleted, it stops at the next item, like the file checks.
+    restore_cue_future_ = QtConcurrent::run(FileThreadPool(), [playlist_backend = playlist_backend_](QPromise<PlaylistItemPtrList> &promise, PlaylistItemPtrList items) {
+      playlist_backend->RestoreCueData(items, [&promise]() { return promise.isCanceled(); });
+      promise.addResult(items);
+    }, loaded_items.value());
+    QFutureWatcher<PlaylistItemPtrList> *cue_watcher = new QFutureWatcher<PlaylistItemPtrList>(this);
+    // When the playlist is cleared, the restore is done without waiting for the CUE step, which can be waiting for a file thread, or reading a CUE sheet on an unreachable share.
+    const auto cue_step_done = [this, cue_watcher]() {
+      QObject::disconnect(cue_watcher, nullptr, this, nullptr);
+      cue_watcher->deleteLater();
+      // The future holds the items, which are not kept after they are restored.
+      restore_cue_future_ = QFuture<PlaylistItemPtrList>();
+      ItemsLoaded(cue_watcher->isCanceled() || cue_watcher->future().resultCount() == 0 ? std::nullopt : std::optional<PlaylistItemPtrList>(cue_watcher->result()));
+    };
+    QObject::connect(cue_watcher, &QFutureWatcher<PlaylistItemPtrList>::finished, this, cue_step_done);
+    QObject::connect(cue_watcher, &QFutureWatcher<PlaylistItemPtrList>::canceled, this, cue_step_done);
+    cue_watcher->setFuture(restore_cue_future_);
+    // The file threads are shared by the playlists, the CUE step of a deleted playlist is skipped, so the other playlists and exiting don't wait for it.
+    QObject::connect(cue_watcher, &QObject::destroyed, cue_watcher, [future = restore_cue_future_]() mutable { future.cancel(); });
+  });
   watcher->setFuture(future);
 
 }
@@ -2484,11 +2563,7 @@ void Playlist::ClearCollectionItems() {
 
 }
 
-void Playlist::ItemsLoaded() {
-
-  QFutureWatcher<std::optional<PlaylistItemPtrList>> *watcher = static_cast<QFutureWatcher<std::optional<PlaylistItemPtrList>>*>(sender());
-  const std::optional<PlaylistItemPtrList> loaded_items = watcher->result();
-  watcher->deleteLater();
+void Playlist::ItemsLoaded(const std::optional<PlaylistItemPtrList> &loaded_items) {
 
   const QHash<int, Song> changed_songs = std::exchange(songs_changed_while_restoring_, QHash<int, Song>());
 
@@ -2503,12 +2578,17 @@ void Playlist::ItemsLoaded() {
   PlaylistBackend::Playlist playlist;
   if (success) playlist = playlist_backend_->GetPlaylist(id_, &success);
   if (!success) {
-    qLog(Error) << "Could not restore playlist" << id_;
+    if (file_tasks_cancelled_) {
+      qLog(Debug) << "Restoring playlist" << id_ << "was stopped when exiting";
+    }
+    else {
+      qLog(Error) << "Could not restore playlist" << id_;
+    }
     restoring_ = false;
     restore_failed_ = true;
     DropPendingSort();
     // Changes made while restoring were not saved, saving them tries to restore the playlist again, but only once, so it's not tried over and over when the saved items can't be read.
-    if (!std::exchange(restore_retry_, false) && (save_all_ || save_last_played_ || !save_item_uuids_.isEmpty())) {
+    if (!std::exchange(restore_retry_, false) && has_unsaved_changes()) {
       timer_save_->start();
     }
     Q_EMIT RestoreDone();
@@ -2646,7 +2726,7 @@ void Playlist::RemoveItemsWithoutUndo(const QList<int> &indicesIn) {
   // The rows stored in the undo commands are no longer valid.
   undo_stack_->clear();
 
-  FillDynamicFutureAfterRemoval(old_dynamic_future_length);
+  FillEmptyDynamicFuture(old_dynamic_future_length);
 
 }
 
@@ -2673,7 +2753,7 @@ bool Playlist::removeRows(const int row, const int count, const QModelIndex &par
     undo_stack_->push(new PlaylistUndoCommandRemoveItems(this, row, count));
   }
 
-  FillDynamicFutureAfterRemoval(old_dynamic_future_length);
+  FillEmptyDynamicFuture(old_dynamic_future_length);
 
   return true;
 
@@ -2700,7 +2780,7 @@ bool Playlist::removeRows(const QList<int> &rows) {
     undo_stack_->push(new PlaylistUndoCommandRemoveItems(this, sorted_rows));
   }
 
-  FillDynamicFutureAfterRemoval(old_dynamic_future_length);
+  FillEmptyDynamicFuture(old_dynamic_future_length);
 
   return true;
 
@@ -3172,10 +3252,18 @@ int Playlist::IndexByUuId(const QUuid &uuid) const {
 
 void Playlist::Clear() {
 
+  const bool unrestored = has_unrestored_items();
+
   // If loading songs from session restore async, don't insert them
   cancel_restore_ = true;
+  restore_cue_future_.cancel();
   restore_failed_ = false;
   DropPendingSort();
+
+  // The saved sort state is not restored either, so replace it, otherwise the playlist would be sorted by it the next time it's restored.
+  if (unrestored && playlist_backend_) {
+    playlist_backend_->SavePlaylistSortAsync(id_, is_sorted_ ? static_cast<int>(sort_column_) : -1, sort_order_);
+  }
 
   // URLs and smart playlists still being loaded are not inserted in the cleared playlist.
   Q_EMIT PendingInsertsCancelled();
@@ -3187,7 +3275,7 @@ void Playlist::Clear() {
     RemoveItemsWithoutUndo(0, count);
     undo_stack_->clear();
   }
-  else {
+  else if (count > 0) {
     undo_stack_->push(new PlaylistUndoCommandRemoveItems(this, 0, count));
   }
 
@@ -3206,7 +3294,7 @@ void Playlist::RepopulateDynamicPlaylist() {
 
 }
 
-void Playlist::FillDynamicFutureAfterRemoval(const int old_future_length) {
+void Playlist::FillEmptyDynamicFuture(const int old_future_length) {
 
   // Items are normally added when the next item is started, but now there is no next item.
   // When all items were removed, also the history, the playlist is left empty.
@@ -3276,6 +3364,9 @@ void Playlist::ReloadItems(const QList<int> &rows) {
 }
 
 void Playlist::Shuffle() {
+
+  // There is nothing to undo, and an undo command would remove the commands which can be redone.
+  if (items_.isEmpty()) return;
 
   PlaylistItemPtrList new_items(items_);
 
@@ -3475,7 +3566,7 @@ SongList Playlist::GetAllSongs() const {
   songs.reserve(items_.count());
   for (int i = 0; i < items_.count(); ++i) {
     const PlaylistItemPtr item = items_.at(i);
-    songs << item->EffectiveMetadata();
+    songs << item->OriginalMetadata();
   }
   return songs;
 
@@ -3965,7 +4056,25 @@ void Playlist::RemoveDuplicateSongs() {
 
 }
 
-void Playlist::CheckLocalFiles(const std::function<void(const QSet<QString> &filenames, const QSet<QString> &missing_filenames)> &finished) {
+QThreadPool *Playlist::FileThreadPool() {
+
+  static QPointer<QThreadPool> thread_pool;
+  if (!thread_pool) {
+    thread_pool = new QThreadPool(QCoreApplication::instance());
+    thread_pool->setObjectName(u"PlaylistFiles"_s);
+    // More than one, so the files of other playlists are read while the files of one playlist are on an unreachable share.
+    thread_pool->setMaxThreadCount(kFileThreadCount);
+    // The thread pool is deleted after the application instance is cleared, and running tasks, like reading CUE sheets, still need the instance to use the database, so wait for them before that.
+    qAddPostRoutine([]() {
+      if (thread_pool) thread_pool->waitForDone();
+    });
+  }
+
+  return thread_pool;
+
+}
+
+QFuture<QSet<QString>> Playlist::CheckLocalFiles(const std::function<void(const QSet<QString> &filenames, const QSet<QString> &missing_filenames)> &finished) {
 
   // Only local files are checked, each file once, since the tracks of a CUE sheet have the same file.
   QSet<QString> filenames;
@@ -3973,24 +4082,42 @@ void Playlist::CheckLocalFiles(const std::function<void(const QSet<QString> &fil
     const QUrl url = item->EffectiveMetadata().url();
     if (url.isLocalFile()) filenames << url.toLocalFile();
   }
-  if (filenames.isEmpty()) return;
+  if (filenames.isEmpty() || file_tasks_cancelled_) return QFuture<QSet<QString>>();
 
   // Checking files on a slow or unreachable network share can take long, so it's not done in the GUI thread.
-  QFuture<QSet<QString>> future = QtConcurrent::run(FileCheckThreadPool(), [filenames]() {
+  QFuture<QSet<QString>> future = QtConcurrent::run(FileThreadPool(), [filenames](QPromise<QSet<QString>> &promise) {
     QSet<QString> missing_filenames;
     for (const QString &filename : filenames) {
+      if (promise.isCanceled()) return;
       if (!QFile::exists(filename)) missing_filenames << filename;
     }
-    return missing_filenames;
+    promise.addResult(missing_filenames);
   });
 
   // The playlist can have changed while the files were checked, so the rows are found again by the function.
   QFutureWatcher<QSet<QString>> *watcher = new QFutureWatcher<QSet<QString>>(this);
   QObject::connect(watcher, &QFutureWatcher<QSet<QString>>::finished, this, [watcher, filenames, finished]() {
     watcher->deleteLater();
+    if (watcher->future().resultCount() == 0) return;
     finished(filenames, watcher->result());
   });
   watcher->setFuture(future);
+  // The file threads are shared by the playlists, the check of a deleted playlist is skipped, or stopped at the next file, so the checks of the other playlists and exiting don't wait for it.
+  QObject::connect(watcher, &QObject::destroyed, watcher, [future]() mutable { future.cancel(); });
+  QObject::connect(this, &Playlist::FileTasksCancelled, watcher, [future]() mutable { future.cancel(); });
+
+  return future;
+
+}
+
+void Playlist::CancelFileTasks() {
+
+  file_tasks_cancelled_ = true;
+  Q_EMIT FileTasksCancelled();
+
+  if (restoring_ && !has_unsaved_changes()) {
+    restore_cue_future_.cancel();
+  }
 
 }
 

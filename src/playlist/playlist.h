@@ -62,6 +62,7 @@ class QMimeData;
 class QUndoCommand;
 class QUndoStack;
 class QTimer;
+class QThreadPool;
 
 class TaskManager;
 class UrlHandlers;
@@ -108,6 +109,9 @@ class Playlist : public QAbstractListModel {
                     QObject *parent = nullptr);
 
   ~Playlist() override;
+
+  // Reading files on a slow or unreachable network share can take long, so the files of the playlists are checked and read in a thread pool of their own, and the threads of the global thread pool, which restores and loads playlists, are not all waiting for the files.
+  static QThreadPool *FileThreadPool();
 
   void SkipTracks(const QModelIndexList &source_indexes);
 
@@ -204,6 +208,8 @@ class Playlist : public QAbstractListModel {
   bool is_closed() const { return closed_; }
   void set_closed(const bool closed) { closed_ = closed; }
   bool has_pending_save() const;
+  // True when there are changes which aren't saved, also when they wait for the playlist to be restored, then the save timer is not active.
+  bool has_unsaved_changes() const;
   bool has_pending_inserts() const { return pending_inserts_ > 0; }
   // Incremented every time saving is queued to the playlist backend.
   quint64 save_generation() const { return save_generation_; }
@@ -369,6 +375,9 @@ class Playlist : public QAbstractListModel {
   // This starts restoring the playlist again when it failed before, so is_restoring() can be true after this.
   void SavePending();
 
+  // Stops reading files when exiting, also the CUE sheets of a playlist being restored, unless it has unsaved changes, which are saved with the restored items.
+  void CancelFileTasks();
+
  public Q_SLOTS:
   void set_current_row(const int i, const Playlist::AutoScroll autoscroll = Playlist::AutoScroll::Maybe, const bool is_stopping = false, const bool force_inform = false);
   void Paused();
@@ -402,6 +411,7 @@ class Playlist : public QAbstractListModel {
  Q_SIGNALS:
   void PendingInsertsCancelled();
   void PendingInsertsFinished();
+  void FileTasksCancelled();
   // Emitted when items were generated for the dynamic playlist, before they are inserted, or when generating them was cancelled.
   void DynamicItemsGenerated();
   void RestoreFinished();
@@ -446,6 +456,8 @@ class Playlist : public QAbstractListModel {
   bool is_stopped_at_last_played() const { return !current_item_index_.isValid() && removed_current_item_uuid_.isNull() && last_played_item_index_.isValid(); }
   // True when playback was stopped before the last played item, so that item wasn't played yet, and is the next one to play.
   bool is_stopped_before_last_played() const { return is_stopped_at_last_played() && stopped_before_item_index_ == last_played_item_index_; }
+  // True when there is a current item, a last played item to continue from, or the current item was removed, false when nothing was played.
+  bool has_play_position_item() const { return current_item_index_.isValid() || is_stopped_at_last_played() || !removed_current_item_uuid_.isNull(); }
   // The position in the play order which the next and previous items are relative to.
   int play_position() const;
   // The song which the next and previous songs on the same album are found with.
@@ -476,6 +488,8 @@ class Playlist : public QAbstractListModel {
   static PlaylistItemPtrList UndoCommandItems(const QUndoCommand *undo_command);
   // Updates an item which is not in the playlist, if its collection song is one of the songs.
   static void UpdateCollectionItem(const PlaylistItemPtr &item, const QHash<int, Song> &songs_by_id);
+  // Returns true if the rows, in ascending order, are moved to where they already are.
+  bool RowsStayInPlace(const QList<int> &source_rows, const int pos) const;
   void MoveItemsWithoutUndo(const QList<int> &source_rows, int pos);
   void MoveItemWithoutUndo(const int source, const int dest);
   void MoveItemsWithoutUndo(int start, const QList<int> &dest_rows);
@@ -497,13 +511,13 @@ class Playlist : public QAbstractListModel {
   PlaylistGeneratorInserter *NewDynamicInserter(const int count);
   void AddPendingInsert(QObject *inserter);
   void InsertDynamicItems(const int count);
-  // Fills the future of a dynamic playlist again when all the items left to play were removed.
-  void FillDynamicFutureAfterRemoval(const int old_future_length);
+  // Fills the future of a dynamic playlist again when all the items left to play were removed, or moved to the history.
+  void FillEmptyDynamicFuture(const int old_future_length);
 
   // Grays out the songs whose file is missing, and "ungreys" and reloads the songs whose file is back.
   void InvalidateDeletedSongs();
   // Checks in another thread which local files of the songs are missing, and calls the function with the checked and the missing file names in the GUI thread.
-  void CheckLocalFiles(const std::function<void(const QSet<QString> &filenames, const QSet<QString> &missing_filenames)> &finished);
+  QFuture<QSet<QString>> CheckLocalFiles(const std::function<void(const QSet<QString> &filenames, const QSet<QString> &missing_filenames)> &finished);
 
   void ClearCollectionItems();
 
@@ -521,7 +535,7 @@ class Playlist : public QAbstractListModel {
   void QueueLayoutChanged();
   void SaveItemComplete(TaggerReplyPtr reply, const QPersistentModelIndex &idx, PlaylistItemPtr item, const quint64 save_generation, const Song &pre_edit_metadata);
   void ReloadItemComplete(const QPersistentModelIndex &idx, PlaylistItemPtr item, const Song &new_metadata, const quint64 save_generation, const Song &fallback_metadata, const bool saved);
-  void ItemsLoaded();
+  void ItemsLoaded(const std::optional<PlaylistItemPtrList> &loaded_items);
   void ForceScheduleSave();
   void ScheduleSaveLastPlayed();
   void Save();
@@ -569,6 +583,8 @@ class Playlist : public QAbstractListModel {
 
   QList<QPersistentModelIndex> played_indexes_;
 
+  QPersistentModelIndex previous_item_index_;
+
   QMultiMap<int, PlaylistItemPtr> collection_items_[Song::kSourceCount];
 
   QPersistentModelIndex current_item_index_;
@@ -613,6 +629,8 @@ class Playlist : public QAbstractListModel {
   // A song was played, or the last played song was reset, before the saved items were restored, it's newer than the saved last played song.
   bool last_played_changed_before_restored_;
 
+  QFuture<PlaylistItemPtrList> restore_cue_future_;
+
   // The sort to do when the saved items are restored, the column is -1 to stop treating the playlist as sorted.
   struct PendingSort {
     int column;
@@ -633,6 +651,7 @@ class Playlist : public QAbstractListModel {
   // The number of pending items which are not being generated yet, since only one batch is generated at a time.
   int dynamic_items_queued_;
   int pending_inserts_;
+  bool file_tasks_cancelled_;
   quint64 dynamic_generation_;
   QPointer<PlaylistGeneratorInserter> dynamic_inserter_;
 

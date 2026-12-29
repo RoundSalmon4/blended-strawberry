@@ -954,7 +954,7 @@ void CollectionWatcher::ScanSubdirectory(const CollectionDirectory &dir, const Q
       }
 #endif
 #ifdef HAVE_EBUR128
-      if (song_ebur128_loudness_analysis_ && (!matching_song.ebur128_integrated_loudness_lufs() || !matching_song.ebur128_loudness_range_lu())) {
+      if (song_ebur128_loudness_analysis_ && !matching_song.ebur128_analysis_failed() && (!matching_song.ebur128_integrated_loudness_lufs() || !matching_song.ebur128_loudness_range_lu())) {
         missing_loudness_characteristics = true;
       }
 #endif
@@ -1022,7 +1022,7 @@ void CollectionWatcher::ScanSubdirectory(const CollectionDirectory &dir, const Q
         }
       }
 #endif
-      if (song_tracking_ && !fingerprint.isEmpty() && fingerprint != "NONE"_L1 && FindSongsByFingerprint(file, fingerprint, matching_songs)) {
+      if (song_tracking_ && !fingerprint.isEmpty() && fingerprint != "NONE"_L1 && FindSongsByFingerprint(file, fingerprint, t, matching_songs)) {
 
         // The song is in the database and still on disk.
         // Check the mtime to see if it's been changed since it was added.
@@ -1564,7 +1564,7 @@ void CollectionWatcher::UseMediaFileWhileCueSheetUnreadable(const QString &file,
     missing_fingerprint = song_tracking_ && file_song_in_db.fingerprint().isEmpty();
 #endif
 #ifdef HAVE_EBUR128
-    missing_loudness_characteristics = song_ebur128_loudness_analysis_ && (!file_song_in_db.ebur128_integrated_loudness_lufs() || !file_song_in_db.ebur128_loudness_range_lu());
+    missing_loudness_characteristics = song_ebur128_loudness_analysis_ && !file_song_in_db.ebur128_analysis_failed() && (!file_song_in_db.ebur128_integrated_loudness_lufs() || !file_song_in_db.ebur128_loudness_range_lu());
 #endif
     if (!changed_lrc && !changed_art && !missing_fingerprint && !missing_loudness_characteristics) {
       return;
@@ -1687,6 +1687,8 @@ SongList CollectionWatcher::ScanNewFile(const QString &file, const QString &fing
 
 void CollectionWatcher::AddChangedSong(const Song &matching_song, const Song &new_song, ScanTransaction &t) {
 
+  t.matched_song_ids_.insert(matching_song.id());
+
   bool notify_new = false;
   QStringList changes;
 
@@ -1782,6 +1784,7 @@ void CollectionWatcher::PerformEBUR128Analysis(Song &song) const {
     song.set_ebur128_integrated_loudness_lufs(loudness_characteristics->loudness_lufs);
     song.set_ebur128_loudness_range_lu(loudness_characteristics->range_lu);
   }
+  song.set_ebur128_analysis_failed(!loudness_characteristics);
 #else
   Q_UNUSED(song)
 #endif
@@ -2054,17 +2057,27 @@ bool CollectionWatcher::FindSongsByPath(const QHash<QString, SongList> &songs_by
 
 }
 
-bool CollectionWatcher::FindSongsByFingerprint(const QString &file, const QString &fingerprint, SongList &songs_out) {
+bool CollectionWatcher::FindSongsByFingerprint(const QString &file, const QString &fingerprint, const ScanTransaction &t, SongList &songs_out) const {
 
+  const QString name = QFileInfo(file).fileName();
+  SongList songs_with_same_name;
   const SongList songs = backend_->GetSongsByFingerprint(fingerprint);
   for (const Song &song : songs) {
-    QString filename = song.url().toLocalFile();
-    QFileInfo info(filename);
+    if (t.matched_song_ids_.contains(song.id())) continue;
+    const QString filename = song.url().toLocalFile();
+    const QFileInfo info(filename);
     // Allow multiple songs in different directories with the same fingerprint.
     // Only use the matching song by fingerprint if it doesn't already exist in a different path.
     if (file == filename || !info.exists()) {
       songs_out << song;
+      if (info.fileName() == name) {
+        songs_with_same_name << song;
+      }
     }
+  }
+
+  if (!songs_with_same_name.isEmpty()) {
+    songs_out = songs_with_same_name;
   }
 
   return !songs_out.isEmpty();

@@ -24,6 +24,8 @@
 
 #include "config.h"
 
+#include <functional>
+
 #include <QtGlobal>
 #include <QObject>
 #include <QPersistentModelIndex>
@@ -102,8 +104,12 @@ class PlaylistManager : public PlaylistManagerInterface {
   PlaylistContainer *playlist_container() const override { return playlist_container_; }
 
   // Saves the changes of the playlists waiting to be saved, before the playlist backend exits.
-  // Playlists still being restored are saved when they are restored, PendingPlaylistsSaved() is emitted when all playlists are saved.
+  // Playlists still being restored are saved when they are restored, PendingPlaylistsSaved() is emitted when all playlists are saved, and the playlists being saved to files are written.
   void SavePendingPlaylistsAsync();
+
+  // Calls the function with all the songs of the playlist, also when it's closed, still restoring, or could not be restored, then the saved songs are read from the database first.
+  // The function is called directly when the playlist is restored, and with success set to false when the songs could not be read.
+  void LoadSongs(const int id, const std::function<void(const bool success, const SongList &songs)> &finished);
 
  public Q_SLOTS:
   bool New(const QString &name, const SongList &songs = SongList(), const QString &special_type = QString()) override;
@@ -166,7 +172,6 @@ class PlaylistManager : public PlaylistManagerInterface {
   void OneOfPlaylistsQueueChanged();
   void UpdateSummaryText();
   void UpdateCollectionSongs(const SongList &songs);
-  void ItemsLoadedForSavePlaylist(const QString &playlist_name, const SongList &songs, const QString &filename, const PlaylistSettings::PathType path_type);
   void PlaylistLoadingFinished(Playlist *playlist);
   void ClosedPlaylistSaved(const int id, const quint64 sequence);
   void NewDynamicPlaylist(const QString &name, PlaylistGeneratorPtr generator, const bool play_now, const bool enqueue, const bool enqueue_next);
@@ -186,8 +191,13 @@ class PlaylistManager : public PlaylistManagerInterface {
   void DeleteClosedPlaylist(const int id);
   // Shows the file dialog for saving a playlist, and returns the file name, or an empty string if it was cancelled.
   QString GetSaveFileName(const QString &filename, const QString &filters, QString &selected_filter) const;
+  // Makes exiting wait until the playlist is restored and its pending changes are saved, or until it's deleted.
+  void WaitForRestoreAndSave(Playlist *playlist);
   void SavePendingWhenRestored(Playlist *playlist);
   void PendingPlaylistSaved(Playlist *playlist);
+  void FileSaveFinished();
+  // Saves the changes made while waiting, and emits PendingPlaylistsSaved() when exiting and nothing is left to wait for.
+  void CheckPendingPlaylistsSaved();
 
  private:
   struct Data {
@@ -238,6 +248,11 @@ class PlaylistManager : public PlaylistManagerInterface {
 
   // All the playlists which have been open since startup, also when they are closed now.
   QSet<int> opened_playlist_ids_;
+
+  // The number of playlists being saved to files which are waiting for their songs to be read.
+  int pending_file_saves_;
+  // Set when exiting, until PendingPlaylistsSaved() is emitted.
+  bool saving_pending_playlists_;
 };
 
 #endif  // PLAYLISTMANAGER_H

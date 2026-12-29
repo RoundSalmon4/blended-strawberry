@@ -96,13 +96,13 @@ void SongLoaderInserter::Load(Playlist *destination, const int row, const bool p
       loaded_songs_[i] = loader->songs();
       playlist_name_ = loader->playlist_name();
     }
-    
+
     // Always check for errors, even on success (e.g., playlist parsed but some songs failed to load)
     const QStringList errors = loader->errors();
     for (const QString &error : errors) {
       Q_EMIT Error(error);
     }
-    
+
     delete loader;
   }
 
@@ -167,9 +167,11 @@ void SongLoaderInserter::LoadMetadata(Playlist *destination, const SongList &son
 
   QObject::connect(destination, &Playlist::destroyed, this, &SongLoaderInserter::ReleaseDestination);
   QObject::connect(this, &SongLoaderInserter::EffectiveLoadFinished, this, &SongLoaderInserter::UpdateItems);
+  QObject::connect(destination, &Playlist::FileTasksCancelled, this, &SongLoaderInserter::ReleaseDestination);
 
   SongLoader *loader = new SongLoader(url_handlers_, collection_backend_, tagger_client_, this);
-  (void)QtConcurrent::run(&SongLoaderInserter::AsyncLoadMetadata, this, loader);
+  // The files can be on a slow or unreachable network share, so they are read in the file threads of the playlists.
+  (void)QtConcurrent::run(Playlist::FileThreadPool(), &SongLoaderInserter::AsyncLoadMetadata, this, loader);
 
 }
 

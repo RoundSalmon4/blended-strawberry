@@ -49,11 +49,13 @@
 
 #include <QtDebug>
 #include <QMimeData>
+#include <QItemSelectionModel>
 #include <QUrl>
 #include <QByteArray>
 #include <QDataStream>
 #include <QIODevice>
 #include <QSet>
+#include <QFuture>
 #include <QUuid>
 #include <QFile>
 #include <QFont>
@@ -64,6 +66,8 @@
 #include <QTemporaryDir>
 #include <QTemporaryFile>
 #include <QUndoStack>
+#include <QMutexLocker>
+#include <QSqlQuery>
 #include <QThread>
 #include <QEventLoop>
 #include <QTimer>
@@ -222,6 +226,9 @@ class PlaylistTest : public ::testing::Test {
 
   // Forwards to the private Playlist::InvalidateDeletedSongs().
   void InvalidateDeletedSongs() { playlist_.InvalidateDeletedSongs(); }
+
+  // Forwards to the private Playlist::CheckLocalFiles().
+  static QFuture<QSet<QString>> CheckLocalFiles(Playlist *playlist, const std::function<void(const QSet<QString> &filenames, const QSet<QString> &missing_filenames)> &finished) { return playlist->CheckLocalFiles(finished); }
 
   // Forwards to the private Playlist::SaveItemComplete(), to let tests exercise the write-failure path directly instead of via a real asynchronous tag write. On failure this now triggers a real (asynchronous) ReloadItem(), so callers must pump the event loop (see WaitFor()) for the result to apply.
   void CallSaveItemComplete(TaggerReplyPtr reply, const QPersistentModelIndex &idx, const PlaylistItemPtr &item, const quint64 save_generation, const Song &pre_edit_metadata) {
@@ -486,6 +493,56 @@ TEST_F(PlaylistTest, RepeatAlbum) {
 
   playlist_.set_current_row(2);
   EXPECT_EQ(0, playlist_.next_row());
+
+}
+
+// Regression test: when nothing was played, the previous song was searched for on the album of an empty song when repeating or shuffling albums, so there was none, or it was a song without tags.
+TEST_F(PlaylistTest, PreviousWhenNothingWasPlayed) {
+
+  using RepeatMode = PlaylistSequence::RepeatMode;
+  using ShuffleMode = PlaylistSequence::ShuffleMode;
+
+  playlist_.InsertItems(PlaylistItemPtrList()
+      << MakeMockItemP(u"One"_s, u"Artist"_s, u"Album one"_s)
+      << MakeMockItemP(u"Untagged"_s)
+      << MakeMockItemP(u"Two"_s, u"Artist"_s, u"Album two"_s)
+      << MakeMockItemP(u"Three"_s, u"Artist"_s, u"Album one"_s));
+  ASSERT_EQ(4, playlist_.rowCount(QModelIndex()));
+  ASSERT_EQ(-1, playlist_.current_row());
+  ASSERT_EQ(-1, playlist_.last_played_row());
+
+  playlist_.sequence()->SetRepeatMode(RepeatMode::Off);
+  EXPECT_EQ(-1, playlist_.previous_row());
+
+  playlist_.sequence()->SetRepeatMode(RepeatMode::Playlist);
+  EXPECT_EQ(3, playlist_.previous_row());
+
+  playlist_.sequence()->SetRepeatMode(RepeatMode::Album);
+  EXPECT_EQ(0, playlist_.next_row());
+  EXPECT_EQ(3, playlist_.previous_row());
+
+  // The previous song is the last song in the shuffle order, which is the only one left when the others are skipped.
+  playlist_.sequence()->SetShuffleMode(ShuffleMode::InsideAlbum);
+  playlist_.sequence()->SetRepeatMode(RepeatMode::Off);
+  EXPECT_EQ(-1, playlist_.previous_row());
+  playlist_.sequence()->SetRepeatMode(RepeatMode::Playlist);
+  EXPECT_NE(-1, playlist_.previous_row());
+  playlist_.SkipTracks(QModelIndexList() << playlist_.index(0, 0) << playlist_.index(1, 0) << playlist_.index(3, 0));
+  EXPECT_EQ(2, playlist_.previous_row());
+  playlist_.SkipTracks(QModelIndexList() << playlist_.index(0, 0) << playlist_.index(1, 0) << playlist_.index(3, 0));
+
+  // The previous song is still on the same album when a song was played.
+  playlist_.sequence()->SetShuffleMode(ShuffleMode::Off);
+  playlist_.sequence()->SetRepeatMode(RepeatMode::Album);
+  playlist_.set_current_row(0);
+  EXPECT_EQ(3, playlist_.previous_row());
+  playlist_.set_current_row(-1);
+  EXPECT_EQ(0, playlist_.last_played_row());
+  playlist_.reset_played_indexes();
+  EXPECT_EQ(3, playlist_.previous_row());
+  playlist_.set_current_row(2);
+  playlist_.reset_played_indexes();
+  EXPECT_EQ(2, playlist_.previous_row());
 
 }
 
@@ -1545,6 +1602,62 @@ TEST_F(PlaylistTest, UndoRedoAutoSortedInsert) {
   EXPECT_EQ(u"D"_s, TitleAt(playlist_, 0));
   EXPECT_EQ(u"B"_s, TitleAt(playlist_, 1));
   EXPECT_FALSE(IsSorted());
+
+}
+
+// Regression test: when a collection item was replaced by an item of another source, the old item was looked up with the ID and source of the new song, so it was not removed from the collection items.
+TEST_F(PlaylistTest, ReplacedCollectionItemIsRemovedFromCollectionItems) {
+
+  Song song(Song::Source::Collection);
+  song.Init(u"Title"_s, u"Artist"_s, u"Album"_s, 123);
+  song.set_id(1);
+  song.set_url(QUrl::fromLocalFile(u"/music/song.flac"_s));
+  playlist_.InsertItems(PlaylistItemPtrList() << std::make_shared<CollectionPlaylistItem>(song));
+  ASSERT_EQ(1, playlist_.collection_items(Song::Source::Collection, 1).count());
+
+  // The file is loaded again, but it's no longer in the collection.
+  Song loaded_song(Song::Source::LocalFile);
+  loaded_song.Init(u"Title loaded"_s, u"Artist"_s, u"Album"_s, 123);
+  loaded_song.set_url(song.url());
+  playlist_.UpdateItems(SongList() << loaded_song);
+  ASSERT_EQ(u"Title loaded"_s, TitleAt(playlist_, 0));
+  ASSERT_EQ(Song::Source::LocalFile, playlist_.item_at(0)->source());
+
+  EXPECT_EQ(0, playlist_.collection_items(Song::Source::Collection, 1).count());
+
+}
+
+// Regression test: MPRIS clients were not notified when the tags of added songs were loaded, so they kept showing the filenames.
+TEST_F(PlaylistTest, LoadedSongsNotifyMetadataChanged) {
+
+  const auto make_song = [](const Song::Source source, const QString &filename, const QString &title) {
+    Song song(source);
+    song.Init(title, u"Artist"_s, u"Album"_s, 123);
+    song.set_url(QUrl::fromLocalFile(u"/music/"_s + filename));
+    return song;
+  };
+  playlist_.InsertSongs(SongList() << make_song(Song::Source::LocalFile, u"1.flac"_s, u"1.flac"_s) << make_song(Song::Source::LocalFile, u"2.flac"_s, u"2.flac"_s) << make_song(Song::Source::LocalFile, u"3.flac"_s, u"3.flac"_s));
+  ASSERT_EQ(3, playlist_.rowCount(QModelIndex()));
+  const QUuid uuid1 = playlist_.item_at(0)->uuid();
+  const QUuid uuid2 = playlist_.item_at(1)->uuid();
+
+  // The loaded metadata must be in the playlist when the signal is sent.
+  QList<QUuid> uuids;
+  QStringList titles;
+  QObject::connect(&playlist_, &Playlist::PlaylistItemMetadataChanged, &playlist_, [this, &uuids, &titles](const int playlist_id, const QUuid &uuid) {
+    Q_UNUSED(playlist_id)
+    uuids << uuid;
+    const PlaylistItemPtr item = playlist_.ItemByUuId(uuid);
+    titles << (item ? item->EffectiveMetadata().title() : QString());
+  });
+
+  // The second song is in the collection, so its item is replaced, the third song is not loaded.
+  Song collection_song = make_song(Song::Source::Collection, u"2.flac"_s, u"Title 2"_s);
+  collection_song.set_id(1);
+  playlist_.UpdateItems(SongList() << make_song(Song::Source::LocalFile, u"1.flac"_s, u"Title 1"_s) << collection_song);
+
+  EXPECT_EQ(QList<QUuid>() << uuid1 << uuid2, uuids);
+  EXPECT_EQ(QStringList() << u"Title 1"_s << u"Title 2"_s, titles);
 
 }
 
@@ -2806,6 +2919,61 @@ TEST_F(PlaylistTest, FilesAreCheckedWhileGlobalThreadPoolIsBusy) {
 
 }
 
+// Regression test: the check of a deleted playlist still ran, so the checks of the other playlists and exiting waited for it.
+TEST_F(PlaylistTest, FileCheckOfDeletedPlaylistIsCancelled) {
+
+  QTemporaryDir temp_dir;
+  ASSERT_TRUE(temp_dir.isValid());
+  Song song;
+  song.Init(u"Missing"_s, u"Artist"_s, u"Album"_s, 123);
+  song.set_url(QUrl::fromLocalFile(temp_dir.filePath(u"missing.flac"_s)));
+
+  // Keep the file threads busy, like checks of files on an unreachable share.
+  QThreadPool *thread_pool = Playlist::FileThreadPool();
+  const SharedPtr<QSemaphore> semaphore = std::make_shared<QSemaphore>();
+  const SharedPtr<QSemaphore> started = std::make_shared<QSemaphore>();
+  const int thread_count = thread_pool->maxThreadCount();
+  for (int i = 0; i < thread_count; ++i) {
+    thread_pool->start([semaphore, started]() {
+      started->release();
+      semaphore->acquire();
+    });
+  }
+  QScopeGuard release_threads([semaphore, thread_count]() { semaphore->release(thread_count); });
+  ASSERT_TRUE(started->tryAcquire(thread_count, 5000));
+
+  std::unique_ptr<Playlist> playlist = std::make_unique<Playlist>(nullptr, nullptr, nullptr, nullptr, nullptr, 2);
+  playlist->InsertSongs(SongList() << song);
+  bool checked = false;
+  QFuture<QSet<QString>> future = CheckLocalFiles(&*playlist, [&checked](const QSet<QString> &filenames, const QSet<QString> &missing_filenames) {
+    Q_UNUSED(filenames)
+    Q_UNUSED(missing_filenames)
+    checked = true;
+  });
+  ASSERT_TRUE(future.isValid());
+
+  playlist.reset();
+  EXPECT_TRUE(future.isCanceled());
+
+  // The check of the deleted playlist is skipped, and the check of another playlist is done.
+  release_threads.dismiss();
+  semaphore->release(thread_count);
+  QSet<QString> other_missing_filenames;
+  bool other_checked = false;
+  playlist_.InsertSongs(SongList() << song);
+  CheckLocalFiles(&playlist_, [&other_checked, &other_missing_filenames](const QSet<QString> &filenames, const QSet<QString> &missing_filenames) {
+    Q_UNUSED(filenames)
+    other_missing_filenames = missing_filenames;
+    other_checked = true;
+  });
+  EXPECT_TRUE(QTest::qWaitFor([&other_checked]() { return other_checked; }, 5000));
+  EXPECT_EQ(1, other_missing_filenames.count());
+  EXPECT_TRUE(thread_pool->waitForDone(5000));
+  QCoreApplication::processEvents();
+  EXPECT_FALSE(checked);
+
+}
+
 // Regression test: since the files are checked in another thread, the rows were already shown, and changing their color didn't paint them again.
 TEST_F(PlaylistTest, InvalidateDeletedSongsPaintsChangedRowsAgain) {
 
@@ -2888,6 +3056,141 @@ TEST_F(PlaylistTest, RestoreClearsUndoStack) {
 
     EXPECT_FALSE(playlist.undo_stack()->canUndo());
     EXPECT_FALSE(playlist.undo_stack()->canRedo());
+  }
+
+  database->Close();
+
+}
+
+// Regression test: the CUE sheets were read in the global thread pool while restoring, so when its threads were waiting for files on an unreachable share, other playlists were not restored.
+// The CUE sheets are read in the file threads, and a playlist without CUE tracks is restored while they are busy.
+TEST_F(PlaylistTest, CueSheetsAreReadInFileThreadsWhenRestoring) {
+
+  QTemporaryDir temp_dir;
+  ASSERT_TRUE(temp_dir.isValid());
+  SharedPtr<Database> database = std::make_shared<Database>(nullptr, nullptr, temp_dir.filePath(u"strawberry.db"_s));
+  SharedPtr<PlaylistBackend> playlist_backend = std::make_shared<PlaylistBackend>(database, tagger_client_, nullptr);
+
+  const QString cue_path = temp_dir.filePath(u"album.cue"_s);
+  {
+    QFile cue_file(cue_path);
+    ASSERT_TRUE(cue_file.open(QIODevice::WriteOnly));
+    cue_file.write("FILE \"album.flac\" WAVE\n  TRACK 01 AUDIO\n    TITLE \"CUE title\"\n    INDEX 01 00:00:00\n");
+  }
+  // The tracks of a CUE sheet without its audio file are skipped.
+  ASSERT_TRUE(QFile::copy(u":/audio/strawberry.flac"_s, temp_dir.filePath(u"album.flac"_s)));
+  Song cue_song(Song::Source::LocalFile);
+  cue_song.Init(u"Saved title"_s, u"Artist"_s, u"Album"_s, 0, 180'000'000'000LL);
+  cue_song.set_url(QUrl::fromLocalFile(temp_dir.filePath(u"album.flac"_s)));
+  cue_song.set_cue_path(cue_path);
+  cue_song.set_filetype(Song::FileType::FLAC);
+  cue_song.set_valid(true);
+  const int cue_playlist_id = playlist_backend->CreatePlaylist(u"CUE"_s, QString());
+  ASSERT_NE(-1, cue_playlist_id);
+  playlist_backend->SavePlaylist(cue_playlist_id, PlaylistItemSaveDataList() << std::make_shared<SongPlaylistItem>(cue_song)->CreateSaveData(), -1, nullptr);
+  const int stream_playlist_id = playlist_backend->CreatePlaylist(u"Streams"_s, QString());
+  ASSERT_NE(-1, stream_playlist_id);
+  playlist_backend->SavePlaylist(stream_playlist_id, PlaylistItemSaveDataList() << MakeStreamItem(u"Stream"_s)->CreateSaveData(), -1, nullptr);
+
+  {
+    // Keep the file threads busy, like reading files on an unreachable share.
+    QThreadPool *thread_pool = Playlist::FileThreadPool();
+    const SharedPtr<QSemaphore> semaphore = std::make_shared<QSemaphore>();
+    const SharedPtr<QSemaphore> started = std::make_shared<QSemaphore>();
+    const int thread_count = thread_pool->maxThreadCount();
+    for (int i = 0; i < thread_count; ++i) {
+      thread_pool->start([semaphore, started]() {
+        started->release();
+        semaphore->acquire();
+      });
+    }
+    QScopeGuard release_threads([semaphore, thread_count]() { semaphore->release(thread_count); });
+    ASSERT_TRUE(started->tryAcquire(thread_count, 5000));
+
+    Playlist cue_playlist(nullptr, nullptr, playlist_backend, nullptr, tagger_client_, cue_playlist_id);
+    Playlist stream_playlist(nullptr, nullptr, playlist_backend, nullptr, tagger_client_, stream_playlist_id);
+    WaitForRestoreFinished(&stream_playlist);
+    ASSERT_EQ(1, stream_playlist.rowCount(QModelIndex()));
+
+    // The items are read from the database, the CUE sheet waits for the file threads.
+    ASSERT_TRUE(QThreadPool::globalInstance()->waitForDone(5000));
+    QCoreApplication::processEvents();
+    EXPECT_TRUE(cue_playlist.is_restoring());
+    EXPECT_EQ(0, cue_playlist.rowCount(QModelIndex()));
+
+    release_threads.dismiss();
+    semaphore->release(thread_count);
+    if (cue_playlist.is_restoring()) {
+      WaitForRestoreFinished(&cue_playlist);
+    }
+    ASSERT_EQ(1, cue_playlist.rowCount(QModelIndex()));
+    EXPECT_EQ(u"CUE title"_s, cue_playlist.item_at(0)->EffectiveMetadata().title());
+    ASSERT_TRUE(thread_pool->waitForDone(5000));
+  }
+
+  database->Close();
+
+}
+
+// Regression test: a playlist cleared while its CUE sheets were waiting for a file thread kept restoring until a file thread was free, and exiting waited for it.
+TEST_F(PlaylistTest, ClearedPlaylistDoesNotWaitForCueSheets) {
+
+  QTemporaryDir temp_dir;
+  ASSERT_TRUE(temp_dir.isValid());
+  SharedPtr<Database> database = std::make_shared<Database>(nullptr, nullptr, temp_dir.filePath(u"strawberry.db"_s));
+  SharedPtr<PlaylistBackend> playlist_backend = std::make_shared<PlaylistBackend>(database, tagger_client_, nullptr);
+
+  const QString cue_path = temp_dir.filePath(u"album.cue"_s);
+  {
+    QFile cue_file(cue_path);
+    ASSERT_TRUE(cue_file.open(QIODevice::WriteOnly));
+    cue_file.write("FILE \"album.flac\" WAVE\n  TRACK 01 AUDIO\n    TITLE \"CUE title\"\n    INDEX 01 00:00:00\n");
+  }
+  ASSERT_TRUE(QFile::copy(u":/audio/strawberry.flac"_s, temp_dir.filePath(u"album.flac"_s)));
+  Song cue_song(Song::Source::LocalFile);
+  cue_song.Init(u"Saved title"_s, u"Artist"_s, u"Album"_s, 0, 180'000'000'000LL);
+  cue_song.set_url(QUrl::fromLocalFile(temp_dir.filePath(u"album.flac"_s)));
+  cue_song.set_cue_path(cue_path);
+  cue_song.set_filetype(Song::FileType::FLAC);
+  cue_song.set_valid(true);
+  const int cue_playlist_id = playlist_backend->CreatePlaylist(u"CUE"_s, QString());
+  ASSERT_NE(-1, cue_playlist_id);
+  playlist_backend->SavePlaylist(cue_playlist_id, PlaylistItemSaveDataList() << std::make_shared<SongPlaylistItem>(cue_song)->CreateSaveData(), -1, nullptr);
+
+  {
+    // Keep the file threads busy, like checks of files on an unreachable share.
+    QThreadPool *thread_pool = Playlist::FileThreadPool();
+    const SharedPtr<QSemaphore> semaphore = std::make_shared<QSemaphore>();
+    const SharedPtr<QSemaphore> started = std::make_shared<QSemaphore>();
+    const int thread_count = thread_pool->maxThreadCount();
+    for (int i = 0; i < thread_count; ++i) {
+      thread_pool->start([semaphore, started]() {
+        started->release();
+        semaphore->acquire();
+      });
+    }
+    QScopeGuard release_threads([semaphore, thread_count]() { semaphore->release(thread_count); });
+    ASSERT_TRUE(started->tryAcquire(thread_count, 5000));
+
+    Playlist cue_playlist(nullptr, nullptr, playlist_backend, nullptr, tagger_client_, cue_playlist_id);
+    ASSERT_TRUE(QThreadPool::globalInstance()->waitForDone(5000));
+    QCoreApplication::processEvents();
+    ASSERT_TRUE(cue_playlist.is_restoring());
+
+    // The restore is done while the file threads are still busy.
+    QSignalSpy spy(&cue_playlist, &Playlist::RestoreDone);
+    cue_playlist.Clear();
+    EXPECT_TRUE(QTest::qWaitFor([&cue_playlist]() { return !cue_playlist.is_restoring(); }, 5000));
+    EXPECT_EQ(1, spy.count());
+    EXPECT_EQ(0, cue_playlist.rowCount(QModelIndex()));
+
+    // The CUE sheet is not inserted when the file threads are free.
+    release_threads.dismiss();
+    semaphore->release(thread_count);
+    ASSERT_TRUE(thread_pool->waitForDone(5000));
+    QCoreApplication::processEvents();
+    EXPECT_EQ(1, spy.count());
+    EXPECT_EQ(0, cue_playlist.rowCount(QModelIndex()));
   }
 
   database->Close();
@@ -3017,6 +3320,64 @@ TEST_F(PlaylistTest, SortStateIsRestored) {
     EXPECT_TRUE(playlist.is_sorted());
     EXPECT_EQ(Playlist::Column::Title, playlist.sort_column());
     EXPECT_EQ(Qt::DescendingOrder, playlist.sort_order());
+  }
+
+  database->Close();
+
+}
+
+// Regression test: clearing a playlist before it was restored kept its saved sort state, so it was sorted again the next time it was restored.
+TEST_F(PlaylistTest, ClearingUnrestoredPlaylistClearsSavedSortState) {
+
+  QTemporaryDir temp_dir;
+  ASSERT_TRUE(temp_dir.isValid());
+
+  SharedPtr<Database> database = std::make_shared<Database>(nullptr, nullptr, temp_dir.filePath(u"strawberry.db"_s));
+  SharedPtr<PlaylistBackend> playlist_backend = std::make_shared<PlaylistBackend>(database, tagger_client_, nullptr);
+
+  // Renames the table with the playlist items, so reading them fails until it's renamed back.
+  const auto rename_table = [&database](const QString &old_name, const QString &new_name) {
+    QMutexLocker l(database->Mutex());
+    QSqlQuery q(database->Connect());
+    return q.exec(u"ALTER TABLE %1 RENAME TO %2"_s.arg(old_name, new_name));
+  };
+
+  enum class State { Restoring, RestoreFailed, Restored };
+  for (const State state : {State::Restoring, State::RestoreFailed, State::Restored}) {
+    SCOPED_TRACE(static_cast<int>(state));
+
+    const int playlist_id = playlist_backend->CreatePlaylist(u"Sorted"_s, QString());
+    ASSERT_NE(-1, playlist_id);
+    playlist_backend->SavePlaylist(playlist_id, PlaylistItemSaveDataList() << MakeStreamItem(u"B"_s)->CreateSaveData(), -1, nullptr);
+    playlist_backend->SavePlaylistSort(playlist_id, static_cast<int>(Playlist::Column::Title), Qt::DescendingOrder);
+    ASSERT_EQ(static_cast<int>(Playlist::Column::Title), playlist_backend->GetPlaylist(playlist_id).sort_column);
+
+    {
+      if (state == State::RestoreFailed) {
+        ASSERT_TRUE(rename_table(u"playlist_items"_s, u"hidden_playlist_items"_s));
+      }
+      Playlist playlist(nullptr, nullptr, playlist_backend, nullptr, tagger_client_, playlist_id);
+      ASSERT_TRUE(playlist.is_restoring());
+      if (state != State::Restoring) {
+        ASSERT_TRUE(WaitFor([&playlist]() { return !playlist.is_restoring(); }));
+      }
+      if (state == State::RestoreFailed) {
+        ASSERT_TRUE(rename_table(u"hidden_playlist_items"_s, u"playlist_items"_s));
+      }
+      ASSERT_EQ(state != State::Restored, playlist.has_unrestored_items());
+      // The header shows the sort state of a restored playlist, and it's kept when the playlist is cleared.
+      EXPECT_EQ(state == State::Restored, playlist.is_sorted());
+      playlist.Clear();
+      EXPECT_EQ(state == State::Restored, playlist.is_sorted());
+      ASSERT_TRUE(WaitFor([&playlist]() { return !playlist.is_restoring(); }));
+      playlist.SavePending();
+      QCoreApplication::processEvents();
+    }
+
+    Playlist playlist(nullptr, nullptr, playlist_backend, nullptr, tagger_client_, playlist_id);
+    WaitForRestoreFinished(&playlist);
+    EXPECT_EQ(0, playlist.rowCount());
+    EXPECT_EQ(state == State::Restored, playlist.is_sorted());
   }
 
   database->Close();
@@ -3314,6 +3675,58 @@ TEST_F(PlaylistTest, QueueMove) {
   reset_queue();
   queue->MoveDown(QList<int>() << 2);
   EXPECT_EQ(QList<int>() << 0 << 1 << 3 << 2 << 4, queued_source_rows());
+
+}
+
+// Regression test: a queued track which was played while it wasn't the first in the queue stayed in the queue, so it was played again when it was next in the queue.
+TEST_F(PlaylistTest, PlayedTrackIsRemovedFromQueue) {
+
+  playlist_.InsertItems(PlaylistItemPtrList() << MakeMockItemP(u"Zero"_s) << MakeMockItemP(u"One"_s) << MakeMockItemP(u"Two"_s) << MakeMockItemP(u"Three"_s));
+  playlist_.queue()->ToggleTracks(QModelIndexList() << playlist_.index(3, 0) << playlist_.index(1, 0));
+  ASSERT_EQ(2, playlist_.queue()->rowCount(QModelIndex()));
+  ASSERT_EQ(3, playlist_.next_row());
+
+  // The second queued track is played, like when it's double-clicked.
+  playlist_.set_current_row(1);
+  EXPECT_EQ(1, playlist_.queue()->rowCount(QModelIndex()));
+  EXPECT_FALSE(playlist_.queue()->ContainsSourceRow(1));
+  EXPECT_EQ(-1, playlist_.data(playlist_.index(1, 0), Playlist::Role_QueuePosition).toInt());
+  EXPECT_EQ(0, playlist_.data(playlist_.index(3, 0), Playlist::Role_QueuePosition).toInt());
+  EXPECT_EQ(3, playlist_.next_row());
+
+  // The first queued track is played next, then the queue is empty, and the track after it is played.
+  playlist_.set_current_row(playlist_.next_row());
+  EXPECT_TRUE(playlist_.queue()->is_empty());
+  EXPECT_EQ(-1, playlist_.next_row());
+
+}
+
+// Regression test: restarting the playing track removed it from the queue, when it was queued to be played again later.
+TEST_F(PlaylistTest, RestartedTrackStaysInQueue) {
+
+  playlist_.InsertItems(PlaylistItemPtrList() << MakeMockItemP(u"Zero"_s) << MakeMockItemP(u"One"_s) << MakeMockItemP(u"Two"_s));
+  playlist_.set_current_row(0);
+  playlist_.queue()->ToggleTracks(QModelIndexList() << playlist_.index(2, 0) << playlist_.index(0, 0));
+  ASSERT_EQ(2, playlist_.queue()->rowCount(QModelIndex()));
+
+  // The playing track is restarted, like with Previous, or when it's double-clicked.
+  playlist_.set_current_row(0);
+  EXPECT_EQ(2, playlist_.queue()->rowCount(QModelIndex()));
+  EXPECT_EQ(1, playlist_.data(playlist_.index(0, 0), Playlist::Role_QueuePosition).toInt());
+  EXPECT_EQ(2, playlist_.next_row());
+
+  // It's played again after the track before it in the queue.
+  playlist_.set_current_row(playlist_.next_row());
+  ASSERT_EQ(0, playlist_.next_row());
+  playlist_.set_current_row(playlist_.next_row());
+  EXPECT_EQ(0, playlist_.current_row());
+  EXPECT_TRUE(playlist_.queue()->is_empty());
+
+  // When it's first in the queue, playing it again is its turn in the queue.
+  playlist_.queue()->ToggleTracks(QModelIndexList() << playlist_.index(0, 0));
+  ASSERT_EQ(0, playlist_.next_row());
+  playlist_.set_current_row(playlist_.next_row());
+  EXPECT_TRUE(playlist_.queue()->is_empty());
 
 }
 
@@ -3643,6 +4056,91 @@ TEST_F(PlaylistTest, UpdateItemMetadataAfterRowsChanged) {
   EXPECT_FALSE(playlist_.UpdateItemMetadata(item_e, changed_metadata(item_e, u"E2"_s), false));
   // Neither is a null item.
   EXPECT_FALSE(playlist_.UpdateItemMetadata(PlaylistItemPtr(), changed_metadata(item_e, u"E3"_s), false));
+
+}
+
+// Regression test: clearing an empty playlist added an undo step which did nothing, and removed the steps which could be redone.
+TEST_F(PlaylistTest, ClearingEmptyPlaylistKeepsUndoStack) {
+
+  playlist_.Clear();
+  EXPECT_EQ(0, playlist_.undo_stack()->count());
+
+  playlist_.InsertItems(PlaylistItemPtrList() << MakeMockItemP(u"One"_s) << MakeMockItemP(u"Two"_s));
+  playlist_.undo_stack()->undo();
+  ASSERT_EQ(0, playlist_.rowCount());
+
+  playlist_.Clear();
+  ASSERT_TRUE(playlist_.undo_stack()->canRedo());
+  playlist_.undo_stack()->redo();
+  EXPECT_EQ(2, playlist_.rowCount());
+
+  // Clearing a playlist with songs can still be undone.
+  playlist_.Clear();
+  EXPECT_EQ(0, playlist_.rowCount());
+  EXPECT_EQ(2, playlist_.undo_stack()->count());
+  playlist_.undo_stack()->undo();
+  EXPECT_EQ(2, playlist_.rowCount());
+
+}
+
+// Regression test: dropping songs where they already are added an undo step which did nothing, and removed the steps which could be redone.
+TEST_F(PlaylistTest, DroppingRowsInPlaceKeepsUndoStack) {
+
+  playlist_.InsertItems(PlaylistItemPtrList() << MakeMockItemP(u"One"_s) << MakeMockItemP(u"Two"_s) << MakeMockItemP(u"Three"_s) << MakeMockItemP(u"Four"_s));
+  playlist_.removeRows(3, 1);
+  playlist_.undo_stack()->undo();
+  const QStringList titles = QStringList() << u"One"_s << u"Two"_s << u"Three"_s << u"Four"_s;
+  ASSERT_EQ(titles, PlaylistTitles(playlist_));
+  ASSERT_EQ(2, playlist_.undo_stack()->count());
+
+  // Above and below the song, in the middle of several songs, and the last song at the end.
+  MoveRows(QList<int>() << 1, 1);
+  MoveRows(QList<int>() << 1, 2);
+  MoveRows(QList<int>() << 0 << 1 << 2, 1);
+  MoveRows(QList<int>() << 3, -1);
+  EXPECT_EQ(titles, PlaylistTitles(playlist_));
+  EXPECT_EQ(2, playlist_.undo_stack()->count());
+
+  ASSERT_TRUE(playlist_.undo_stack()->canRedo());
+  playlist_.undo_stack()->redo();
+  EXPECT_EQ(QStringList() << u"One"_s << u"Two"_s << u"Three"_s, PlaylistTitles(playlist_));
+
+}
+
+// Regression test: shuffling an empty playlist added an undo step which did nothing, and removed the steps which could be redone.
+TEST_F(PlaylistTest, ShufflingEmptyPlaylistKeepsUndoStack) {
+
+  playlist_.Shuffle();
+  EXPECT_EQ(0, playlist_.undo_stack()->count());
+
+  playlist_.InsertItems(PlaylistItemPtrList() << MakeMockItemP(u"One"_s) << MakeMockItemP(u"Two"_s));
+  playlist_.undo_stack()->undo();
+  ASSERT_EQ(0, playlist_.rowCount());
+
+  playlist_.Shuffle();
+  ASSERT_TRUE(playlist_.undo_stack()->canRedo());
+  playlist_.undo_stack()->redo();
+  EXPECT_EQ(2, playlist_.rowCount());
+
+}
+
+// Regression test: the URLs of dragged songs were in the order the songs were selected, so other programs got them in another order than the playlist.
+TEST_F(PlaylistTest, DraggedUrlsAreInPlaylistOrder) {
+
+  const QStringList titles = QStringList() << u"One"_s << u"Two"_s << u"Three"_s << u"Four"_s;
+  PlaylistItemPtrList items;
+  for (const QString &title : titles) items << MakeStreamItem(title);
+  playlist_.InsertItems(items);
+
+  // Select the rows in another order, like when clicking them with Ctrl.
+  QItemSelectionModel selection_model(playlist_.filter());
+  for (const int row : {3, 0, 2}) {
+    selection_model.select(playlist_.filter()->index(row, 0), QItemSelectionModel::Select | QItemSelectionModel::Rows);
+  }
+
+  const ScopedPtr<QMimeData> mimedata(playlist_.filter()->mimeData(selection_model.selectedIndexes()));
+  ASSERT_TRUE(mimedata);
+  EXPECT_EQ(QList<QUrl>() << items[0]->OriginalUrl() << items[2]->OriginalUrl() << items[3]->OriginalUrl(), mimedata->urls());
 
 }
 
@@ -4463,6 +4961,61 @@ TEST_F(PlaylistTest, SortAfterRemovingCurrentKeepsNextItem) {
 
 }
 
+// Regression test: when the playing song was removed from the first row, the position was the same as when nothing was played, so sorting the playlist played the new first song next.
+TEST_F(PlaylistTest, SortAfterRemovingCurrentAtFirstRowKeepsNextItem) {
+
+  InsertAndRemoveCurrent(QStringList() << u"X"_s << u"C"_s << u"A"_s << u"B"_s, 0);
+  if (HasFatalFailure()) return;
+  ASSERT_EQ(u"C"_s, NextTitle());
+
+  // A, B, position, C.
+  playlist_.sort(static_cast<int>(Playlist::Column::Title), Qt::AscendingOrder);
+  ASSERT_EQ(u"A"_s, TitleAt(playlist_, 0));
+  EXPECT_EQ(u"C"_s, NextTitle());
+  playlist_.undo_stack()->undo();
+  ASSERT_EQ(u"C"_s, TitleAt(playlist_, 0));
+  EXPECT_EQ(u"C"_s, NextTitle());
+
+  // Undoing a shuffle.
+  playlist_.Shuffle();
+  playlist_.undo_stack()->undo();
+  ASSERT_EQ(u"C"_s, TitleAt(playlist_, 0));
+  EXPECT_EQ(u"C"_s, NextTitle());
+
+}
+
+// After the playing song is removed, songs inserted or moved to where it was are played next, also when it was the first song, then that's the top of the playlist.
+TEST_F(PlaylistTest, SongsPutWhereRemovedCurrentWasArePlayedNext) {
+
+  InsertAndRemoveCurrent(QStringList() << u"X"_s << u"C"_s << u"A"_s << u"B"_s, 0);
+  if (HasFatalFailure()) return;
+  ASSERT_EQ(u"C"_s, NextTitle());
+
+  // B, C, A.
+  MoveRows(QList<int>() << 2, 0);
+  if (HasFatalFailure()) return;
+  ASSERT_EQ(u"B"_s, TitleAt(playlist_, 0));
+  EXPECT_EQ(u"B"_s, NextTitle());
+  playlist_.undo_stack()->undo();
+  ASSERT_EQ(u"C"_s, TitleAt(playlist_, 0));
+  EXPECT_EQ(u"C"_s, NextTitle());
+
+  playlist_.InsertItems(PlaylistItemPtrList() << MakeMockItemP(u"Y"_s), 0);
+  ASSERT_EQ(u"Y"_s, TitleAt(playlist_, 0));
+  EXPECT_EQ(u"Y"_s, NextTitle());
+  playlist_.undo_stack()->undo();
+  ASSERT_EQ(u"C"_s, TitleAt(playlist_, 0));
+  EXPECT_EQ(u"C"_s, NextTitle());
+
+  // The same as when the removed song was not the first song.
+  playlist_.Clear();
+  InsertAndRemoveCurrent(QStringList() << u"P"_s << u"X"_s << u"C"_s, 1);
+  if (HasFatalFailure()) return;
+  playlist_.InsertItems(PlaylistItemPtrList() << MakeMockItemP(u"Y"_s), 1);
+  EXPECT_EQ(u"Y"_s, NextTitle());
+
+}
+
 // When the last song was removed while playing, there is no next song, so playing continues after the previous song.
 TEST_F(PlaylistTest, SortAfterRemovingLastCurrentContinuesAfterPreviousItem) {
 
@@ -4584,6 +5137,117 @@ TEST_F(PlaylistTest, DynamicPlaylistStartedAfterStopGeneratesMore) {
   EXPECT_EQ(2, playlist.next_row());
   ASSERT_TRUE(WaitFor([&playlist]() { return playlist.rowCount() == 1 + 1 + kFuture; }));
   EXPECT_EQ(1, generator->requested());
+
+}
+
+// Regression test: playing a song in the history of a dynamic playlist made the history shorter, so the songs played after it were played again as the future.
+TEST_F(PlaylistTest, DynamicPlaylistPlayingHistorySongContinuesWithFuture) {
+
+  SharedPtr<TaskManager> task_manager = std::make_shared<TaskManager>();
+  Playlist playlist(task_manager, nullptr, nullptr, nullptr, tagger_client_, 2);
+  playlist.set_sequence(&sequence_);
+
+  constexpr int kFuture = 3;
+  SharedPtr<BlockingDynamicGenerator> generator = std::make_shared<BlockingDynamicGenerator>(kFuture);
+  const GeneratorReleaser generator_releaser(generator);
+  generator->Release(100);
+  playlist.InsertSmartPlaylist(generator);
+  ASSERT_TRUE(WaitFor([&playlist]() { return playlist.rowCount() == kFuture + 1; }));
+  for (int row = 0; row < 3; ++row) {
+    playlist.set_current_row(row);
+  }
+  ASSERT_TRUE(WaitFor([&playlist]() { return playlist.rowCount() == 2 + 1 + kFuture; }));
+  ASSERT_EQ(2, playlist.current_row());
+  const int requested = generator->requested();
+
+  // Song 0 is played again, it's moved after the history, and the songs after it are not played again.
+  playlist.set_current_row(0);
+  EXPECT_EQ(2, playlist.current_row());
+  EXPECT_EQ(u"Song 1"_s, TitleAt(playlist, 0));
+  EXPECT_EQ(u"Song 2"_s, TitleAt(playlist, 1));
+  EXPECT_EQ(u"Song 0"_s, TitleAt(playlist, 2));
+  EXPECT_EQ(3, playlist.next_row());
+  EXPECT_EQ(u"Song 3"_s, TitleAt(playlist, playlist.next_row()));
+  // The history is up to the playing song.
+  EXPECT_EQ(3, playlist.dynamic_history_length());
+
+  // The future is still full, so no songs are added.
+  QTest::qWait(100);
+  EXPECT_EQ(2 + 1 + kFuture, playlist.rowCount());
+  EXPECT_EQ(requested, generator->requested());
+
+}
+
+// Regression test: since a song in the history of a dynamic playlist is moved after the history when it's played, Previous played the song it went back from again, after the songs played since the playlist was stopped.
+TEST_F(PlaylistTest, DynamicPlaylistPreviousGoesBackInHistory) {
+
+  SharedPtr<TaskManager> task_manager = std::make_shared<TaskManager>();
+  Playlist playlist(task_manager, nullptr, nullptr, nullptr, tagger_client_, 2);
+  playlist.set_sequence(&sequence_);
+
+  constexpr int kFuture = 3;
+  SharedPtr<BlockingDynamicGenerator> generator = std::make_shared<BlockingDynamicGenerator>(kFuture);
+  const GeneratorReleaser generator_releaser(generator);
+  generator->Release(100);
+  playlist.InsertSmartPlaylist(generator);
+  ASSERT_TRUE(WaitFor([&playlist]() { return playlist.rowCount() == kFuture + 1; }));
+  for (int row = 0; row < 4; ++row) {
+    playlist.set_current_row(row);
+  }
+  ASSERT_TRUE(WaitFor([&playlist]() { return playlist.rowCount() == 3 + 1 + kFuture; }));
+
+  // Stopped and played again, like Player::Stop(), then only the playing song was played since.
+  playlist.set_current_row(-1);
+  playlist.reset_played_indexes();
+  playlist.set_current_row(3);
+  ASSERT_EQ(u"Song 3"_s, TitleAt(playlist, playlist.current_row()));
+
+  // Previous goes back in the history, one song at a time.
+  for (const QString &title : {u"Song 2"_s, u"Song 1"_s, u"Song 0"_s}) {
+    SCOPED_TRACE(title.toStdString());
+    const int row = playlist.take_previous_row();
+    ASSERT_NE(-1, row);
+    playlist.set_current_row(row);
+    EXPECT_EQ(title, TitleAt(playlist, playlist.current_row()));
+  }
+
+  // The songs after it are played again with Next.
+  EXPECT_EQ(u"Song 1"_s, TitleAt(playlist, playlist.next_row()));
+
+}
+
+// Regression test: after Previous in a dynamic playlist, Next played a new song instead of the song it went back from.
+TEST_F(PlaylistTest, DynamicPlaylistNextAfterPreviousPlaysSongWentBackFrom) {
+
+  SharedPtr<TaskManager> task_manager = std::make_shared<TaskManager>();
+  Playlist playlist(task_manager, nullptr, nullptr, nullptr, tagger_client_, 2);
+  playlist.set_sequence(&sequence_);
+
+  constexpr int kFuture = 3;
+  SharedPtr<BlockingDynamicGenerator> generator = std::make_shared<BlockingDynamicGenerator>(kFuture);
+  const GeneratorReleaser generator_releaser(generator);
+  generator->Release(100);
+  playlist.InsertSmartPlaylist(generator);
+  ASSERT_TRUE(WaitFor([&playlist]() { return playlist.rowCount() == kFuture + 1; }));
+  for (int row = 0; row < 4; ++row) {
+    playlist.set_current_row(row);
+  }
+  ASSERT_TRUE(WaitFor([&playlist]() { return playlist.rowCount() == 3 + 1 + kFuture; }));
+  ASSERT_EQ(u"Song 3"_s, TitleAt(playlist, playlist.current_row()));
+
+  const int previous_row = playlist.take_previous_row();
+  ASSERT_NE(-1, previous_row);
+  playlist.set_current_row(previous_row);
+  ASSERT_EQ(u"Song 2"_s, TitleAt(playlist, playlist.current_row()));
+
+  // Next plays the songs after it again, then the songs which were not played yet.
+  for (const QString &title : {u"Song 3"_s, u"Song 4"_s}) {
+    SCOPED_TRACE(title.toStdString());
+    const int next_row = playlist.next_row();
+    ASSERT_NE(-1, next_row);
+    playlist.set_current_row(next_row);
+    EXPECT_EQ(title, TitleAt(playlist, playlist.current_row()));
+  }
 
 }
 
@@ -5186,8 +5850,17 @@ TEST_F(PlaylistTest, MoveRowsToAllPositions) {
         }
         const PlaylistItemPtrList expected_items = items_before + items_moved + items_after;
 
+        const int undo_count = playlist_.undo_stack()->count();
+        const int undo_index = playlist_.undo_stack()->index();
         MoveRows(rows, pos);
         check(expected_items);
+        // Without a change, there is nothing to undo.
+        if (expected_items == items) {
+          ASSERT_EQ(undo_count, playlist_.undo_stack()->count());
+          ASSERT_EQ(undo_index, playlist_.undo_stack()->index());
+          continue;
+        }
+        ASSERT_EQ(undo_index + 1, playlist_.undo_stack()->index());
         playlist_.undo_stack()->undo();
         check(items);
         playlist_.undo_stack()->redo();
@@ -5685,6 +6358,69 @@ TEST_F(PlaylistTest, DynamicPlaylistIsFilledWhenAllUpcomingSongsAreRemoved) {
     EXPECT_EQ(0, DynamicItemsPending(playlist));
     EXPECT_EQ(0, playlist.rowCount());
     EXPECT_TRUE(playlist.is_dynamic());
+  }
+
+}
+
+// Regression test: when the playing song of a dynamic playlist was moved to the end, or all the songs left to play were moved before it, no songs were added, and the playlist ended.
+TEST_F(PlaylistTest, DynamicPlaylistIsFilledWhenAllUpcomingSongsAreMoved) {
+
+  constexpr int kFuture = 4;
+
+  struct Move {
+    QString name;
+    QList<int> rows;
+    int pos;
+    bool stopped;
+    int current_row;
+    bool filled;
+  };
+  // The history is row 0, the current song is row 1, and the songs left to play are the rows 2 to 5.
+  const QList<Move> moves = {
+    {u"current song to the end"_s, {1}, -1, false, 5, true},
+    {u"current song to the row after the last"_s, {1}, 6, false, 5, true},
+    {u"upcoming songs before the current song"_s, {2, 3, 4, 5}, 1, false, 5, true},
+    {u"last played song to the end when stopped"_s, {1}, -1, true, 5, true},
+    {u"current song before the last two songs"_s, {1}, 4, false, 3, false},
+    {u"some upcoming songs before the current song"_s, {2, 3}, 0, false, 3, false},
+  };
+
+  for (const Move &move : moves) {
+    SCOPED_TRACE(move.name.toStdString());
+    SharedPtr<TaskManager> task_manager = std::make_shared<TaskManager>();
+    Playlist playlist(task_manager, nullptr, nullptr, nullptr, tagger_client_, 2);
+    playlist.set_sequence(&sequence_);
+
+    SharedPtr<BlockingDynamicGenerator> generator = std::make_shared<BlockingDynamicGenerator>(kFuture);
+    const GeneratorReleaser generator_releaser(generator);
+    generator->Release(100);
+    playlist.InsertSmartPlaylist(generator);
+    ASSERT_TRUE(WaitFor([&playlist]() { return playlist.rowCount() == kFuture + 1; }));
+    playlist.set_current_row(0);
+    playlist.set_current_row(1);
+    ASSERT_TRUE(WaitFor([&playlist]() { return playlist.rowCount() == 2 + kFuture; }));
+    ASSERT_EQ(1, generator->requested());
+    if (move.stopped) playlist.set_current_row(-1);
+    const PlaylistItemPtrList old_items = playlist.GetAllItems();
+
+    QModelIndexList indexes;
+    for (const int row : move.rows) indexes << playlist.index(row, 0);
+    const ScopedPtr<QMimeData> mimedata(playlist.mimeData(indexes));
+    EXPECT_TRUE(playlist.dropMimeData(&*mimedata, Qt::MoveAction, move.pos, 0, QModelIndex()));
+    EXPECT_EQ(move.current_row, playlist.last_played_row());
+    EXPECT_EQ(move.filled ? kFuture : 0, DynamicItemsPending(playlist));
+    // The next song is a song left to play, also when it was just added.
+    EXPECT_TRUE(WaitFor([&playlist, &move]() { return playlist.next_row() == move.current_row + 1; }));
+    EXPECT_EQ(2 + kFuture + (move.filled ? kFuture : 0), playlist.rowCount());
+    EXPECT_EQ(1 + (move.filled ? kFuture : 0), generator->requested());
+
+    // The added songs are undone first, then the move.
+    if (move.filled) playlist.undo_stack()->undo();
+    playlist.undo_stack()->undo();
+    EXPECT_EQ(old_items, playlist.GetAllItems());
+    EXPECT_EQ(1, playlist.last_played_row());
+    EXPECT_EQ(2, playlist.next_row());
+    EXPECT_EQ(0, DynamicItemsPending(playlist));
   }
 
 }

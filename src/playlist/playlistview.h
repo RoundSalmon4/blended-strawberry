@@ -100,6 +100,7 @@ class PlaylistView : public QTreeView {
 
   void SetItemDelegates();
   void SetPlaylist(Playlist *playlist);
+  void RestoreScrollPosition(const int scroll_position);
   void RemoveSelected();
 
   void set_filter_shown(const bool filter_shown) { filter_shown_ = filter_shown; }
@@ -147,6 +148,8 @@ class PlaylistView : public QTreeView {
   void timerEvent(QTimerEvent *event) override;
   void mouseMoveEvent(QMouseEvent *event) override;
   void mousePressEvent(QMouseEvent *event) override;
+  void mouseReleaseEvent(QMouseEvent *event) override;
+  void mouseDoubleClickEvent(QMouseEvent *event) override;
   void leaveEvent(QEvent *e) override;
   void paintEvent(QPaintEvent *event) override;
   void dragMoveEvent(QDragMoveEvent *event) override;
@@ -166,7 +169,9 @@ class PlaylistView : public QTreeView {
   void scrollContentsBy(const int dx, const int dy) override;
 
   // QAbstractItemView
+  void updateGeometries() override;
   void rowsInserted(const QModelIndex &parent, const int start, const int end) override;
+  void rowsAboutToBeRemoved(const QModelIndex &parent, const int start, const int end) override;
   void commitData(QWidget *editor) override;
   void closeEditor(QWidget *editor, const QAbstractItemDelegate::EndEditHint hint) override;
   void startDrag(const Qt::DropActions drop_actions) override;
@@ -176,6 +181,7 @@ class PlaylistView : public QTreeView {
   void SetHeaderState();
   void HeaderSectionResized(const int logical_index, const int old_size, const int new_size);
   void InhibitAutoscrollTimeout();
+  void RowsRemoved();
   void MaybeAutoscroll(const Playlist::AutoScroll autoscroll);
   void PlaylistDestroyed();
   void StretchChanged(const bool stretch);
@@ -183,6 +189,7 @@ class PlaylistView : public QTreeView {
   void StopGlowing();
   void StartGlowing();
   void JumpToLastPlayedTrack();
+  void PlaylistRestoreFinished();
   void CopyCurrentSongToClipboard() const;
   void Playing();
   void Stopped();
@@ -221,6 +228,11 @@ class PlaylistView : public QTreeView {
   QModelIndex NextEditableIndex(const QModelIndex &current);
   QModelIndex PrevEditableIndex(const QModelIndex &current);
   int FirstShownColumn() const;
+  void ScrollToRow(const QModelIndex &idx, const QAbstractItemView::ScrollHint hint);
+  static bool IsFilterKey(const QKeyEvent *event);
+  // Returns whether the button is the back or forward button, which skip to the previous or next song.
+  bool IsSkipButton(const Qt::MouseButton button) const;
+  void SkipSong(const QMouseEvent *event);
 
   void RepositionDynamicControls();
 
@@ -287,6 +299,7 @@ class PlaylistView : public QTreeView {
   QTimer *inhibit_autoscroll_timer_;
   bool inhibit_autoscroll_;
   bool currently_autoscrolling_;
+  bool auto_scroll_before_removal_;  // Whether the view scrolls to the current index, saved while rows are removed.
 
   int row_height_;  // Used to invalidate the currenttrack_bar pixmaps
   QList<QPixmap> currenttrack_bar_left_;

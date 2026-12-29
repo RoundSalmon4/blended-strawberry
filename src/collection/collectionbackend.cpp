@@ -567,7 +567,7 @@ SongList CollectionBackend::SongsWithMissingLoudnessCharacteristics(const int id
   QSqlDatabase db(db_->Connect());
 
   SqlQuery q(db);
-  q.prepare(QStringLiteral("SELECT %1 FROM %2 WHERE directory_id = :directory_id AND unavailable = 0 AND (ebur128_integrated_loudness_lufs IS NULL OR ebur128_loudness_range_lu IS NULL)").arg(Song::kRowIdColumnSpec, songs_table_));
+  q.prepare(QStringLiteral("SELECT %1 FROM %2 WHERE directory_id = :directory_id AND unavailable = 0 AND (ebur128_loudness_range_lu IS NULL OR (ebur128_integrated_loudness_lufs IS NULL AND ebur128_loudness_range_lu >= 0))").arg(Song::kRowIdColumnSpec, songs_table_));
   q.BindValue(u":directory_id"_s, id);
   if (!q.Exec()) {
     db_->ReportErrors(q);
@@ -995,6 +995,7 @@ void CollectionBackend::UpdateSongsBySongID(const SongMap &new_songs, const bool
 
   CollectionTask task(task_manager_, tr("Updating %1 database.").arg(Song::TextForSource(source_)));
   ScopedTransaction transaction(&db);
+  if (!transaction.started()) return;
 
   SongList added_songs;
   SongList changed_songs;
@@ -1076,7 +1077,7 @@ void CollectionBackend::UpdateSongsBySongID(const SongMap &new_songs, const bool
     }
   }
 
-  transaction.Commit();
+  if (!transaction.Commit()) return;
 
   if (!deleted_songs.isEmpty()) Q_EMIT SongsDeleted(deleted_songs);
   if (!added_songs.isEmpty()) Q_EMIT SongsAdded(added_songs);
@@ -1787,6 +1788,7 @@ void CollectionBackend::CompilationsNeedUpdating() {
   SongList changed_songs;
 
   ScopedTransaction transaction(&db);
+  if (!transaction.started()) return;
 
   QMap<QString, CompilationInfo>::const_iterator it = compilation_info.constBegin();
   for (; it != compilation_info.constEnd(); ++it) {
@@ -1797,11 +1799,11 @@ void CollectionBackend::CompilationsNeedUpdating() {
     const bool compilation_detected = info.artists.count() > 1;
     const QList<QUrl> &urls = compilation_detected ? info.urls_not_compilation_detected : info.urls_compilation_detected;
     for (const QUrl &url : urls) {
-      UpdateCompilations(db, changed_songs, url, compilation_detected);
+      if (!UpdateCompilations(db, changed_songs, url, compilation_detected) && !transaction.active()) return;
     }
   }
 
-  transaction.Commit();
+  if (!transaction.Commit()) return;
 
   if (!changed_songs.isEmpty()) {
     Q_EMIT SongsChanged(changed_songs);
@@ -1811,6 +1813,7 @@ void CollectionBackend::CompilationsNeedUpdating() {
 
 bool CollectionBackend::UpdateCompilations(const QSqlDatabase &db, SongList &changed_songs, const QUrl &url, const bool compilation_detected) {
 
+  SongList songs;
   {  // Get song, so we can tell the model its updated
     SqlQuery q(db);
     q.prepare(QStringLiteral("SELECT %1 FROM %2 WHERE (url = :url1 OR url = :url2 OR url = :url3 OR url = :url4) AND unavailable = 0").arg(Song::kRowIdColumnSpec, songs_table_));
@@ -1823,7 +1826,7 @@ bool CollectionBackend::UpdateCompilations(const QSqlDatabase &db, SongList &cha
         Song song(source_);
         song.InitFromQuery(q, true);
         song.set_compilation_detected(compilation_detected);
-        changed_songs << song;
+        songs << song;
       }
     }
     else {
@@ -1844,6 +1847,8 @@ bool CollectionBackend::UpdateCompilations(const QSqlDatabase &db, SongList &cha
     db_->ReportErrors(q);
     return false;
   }
+
+  changed_songs << songs;
 
   return true;
 
@@ -1871,7 +1876,8 @@ CollectionBackend::AlbumList CollectionBackend::GetAlbums(const QString &artist,
     return AlbumList();
   }
 
-  QMap<QString, Album> albums;
+  // The parts of the key are kept separate, joined with a dash "A-B" and "C" would have the same key as "A" and "B-C", and an album without an album artist the same key as the songs without an album of an artist with that name.
+  QMap<QStringList, Album> albums;
   while (query.Next()) {
 
     Album album_info;
@@ -1909,23 +1915,8 @@ CollectionBackend::AlbumList CollectionBackend::GetAlbums(const QString &artist,
 
     album_info.art_unset = query.Value(9).toBool();
 
-    QString key;
-    if (!album_info.album_artist.isEmpty()) {
-      key.append(album_info.album_artist);
-    }
-    if (!album_info.album.isEmpty()) {
-      if (!key.isEmpty()) key.append(u'-');
-      key.append(album_info.album);
-    }
-    if (!filetype.isEmpty()) {
-      key.append(filetype);
-    }
     // Songs from CUE sheets are listed as a separate album, the cover can't be embedded in them like for the songs in their own files, and the album only has the CUE sheet of its first song.
-    if (!key.isEmpty() && !album_info.cue_path.isEmpty()) {
-      key.append(u"-cue"_s);
-    }
-
-    if (key.isEmpty()) continue;
+    const QStringList key = QStringList() << album_info.album_artist << album_info.album << filetype << (album_info.cue_path.isEmpty() ? QString() : u"cue"_s);
 
     if (albums.contains(key)) {
       albums[key].urls.append(url);

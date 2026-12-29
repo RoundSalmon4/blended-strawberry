@@ -74,6 +74,21 @@ class CollectionBackendTest : public ::testing::Test {
     return ret;
   }
 
+  // An album in one directory with songs by different artists, "Bad" is between the others.
+  static SongList MakeCompilationSongs() {
+    SongList songs;
+    const QStringList titles = QStringList() << u"First"_s << u"Bad"_s << u"Last"_s;
+    for (const QString &title : titles) {
+      Song song = MakeDummySong(1);
+      song.set_title(title);
+      song.set_artist(u"Artist "_s + title);
+      song.set_album(u"Album"_s);
+      song.set_url(QUrl::fromLocalFile(u"/tmp/album/"_s + title + u".flac"_s));
+      songs << song;
+    }
+    return songs;
+  }
+
   static CollectionSubdirectory Subdir(const int directory_id, const QString &path) {
     CollectionSubdirectory subdir;
     subdir.directory_id = directory_id;
@@ -376,6 +391,104 @@ TEST_F(CollectionBackendTest, MarkSongsUnavailableIsNotReportedWhenCommitFails) 
   const SongList all_songs = backend_->GetAllSongs();
   ASSERT_EQ(1, all_songs.count());
   EXPECT_FALSE(all_songs.constFirst().unavailable());
+
+}
+
+TEST_F(CollectionBackendTest, UpdateSongsBySongIDIsNotReportedWhenCommitFails) {
+
+  SongMap songs;
+  for (const QString &title : QStringList{u"Changed"_s, u"Deleted"_s}) {
+    Song song(Song::Source::Tidal);
+    song.set_song_id(title);
+    song.set_title(title);
+    song.set_url(QUrl(u"tidal:"_s + title));
+    song.set_directory_id(0);
+    songs.insert(song.song_id(), song);
+  }
+  backend_->UpdateSongsBySongID(songs);
+  ASSERT_EQ(2, backend_->GetAllSongs().count());
+  ASSERT_NO_FATAL_FAILURE(FailCommitOnChangedSong(database_));
+
+  Song changed_song = songs.value(u"Changed"_s);
+  changed_song.set_title(u"New title"_s);
+  Song added_song = changed_song;
+  added_song.set_song_id(u"Added"_s);
+  added_song.set_url(QUrl(u"tidal:Added"_s));
+  SongMap new_songs;
+  new_songs.insert(changed_song.song_id(), changed_song);
+  new_songs.insert(added_song.song_id(), added_song);
+
+  QSignalSpy added_spy(&*backend_, &CollectionBackend::SongsAdded);
+  QSignalSpy changed_spy(&*backend_, &CollectionBackend::SongsChanged);
+  QSignalSpy deleted_spy(&*backend_, &CollectionBackend::SongsDeleted);
+  backend_->UpdateSongsBySongID(new_songs);
+
+  EXPECT_EQ(0, added_spy.count());
+  EXPECT_EQ(0, changed_spy.count());
+  EXPECT_EQ(0, deleted_spy.count());
+  QStringList titles;
+  const SongList all_songs = backend_->GetAllSongs();
+  for (const Song &song : all_songs) {
+    titles << song.title();
+  }
+  titles.sort();
+  EXPECT_EQ(QStringList() << u"Changed"_s << u"Deleted"_s, titles);
+
+}
+
+TEST_F(CollectionBackendTest, CompilationsNeedUpdatingIsNotReportedWhenCommitFails) {
+
+  backend_->AddDirectory(u"/tmp"_s);
+  backend_->AddOrUpdateSongs(MakeCompilationSongs());
+  ASSERT_NO_FATAL_FAILURE(FailCommitOnChangedSong(database_));
+
+  QSignalSpy spy(&*backend_, &CollectionBackend::SongsChanged);
+  backend_->CompilationsNeedUpdating();
+
+  EXPECT_EQ(0, spy.count());
+  const SongList songs = backend_->GetAllSongs();
+  ASSERT_EQ(3, songs.count());
+  for (const Song &song : songs) {
+    EXPECT_FALSE(song.compilation_detected());
+  }
+
+}
+
+// Only the songs which were updated are reported, none when the failure ended the whole transaction.
+TEST_F(CollectionBackendTest, CompilationsNeedUpdatingOnlyReportsUpdatedSongs) {
+
+  backend_->AddDirectory(u"/tmp"_s);
+  backend_->AddOrUpdateSongs(MakeCompilationSongs());
+
+  for (const bool rollback : {true, false}) {
+    SCOPED_TRACE(rollback ? "Rollback" : "Abort");
+
+    {
+      QSqlDatabase db(database_->Connect());
+      QSqlQuery q(db);
+      ASSERT_TRUE(q.exec(u"DROP TRIGGER IF EXISTS reject_bad_song"_s));
+      ASSERT_TRUE(q.exec(QStringLiteral("CREATE TRIGGER reject_bad_song BEFORE UPDATE ON %1 WHEN NEW.title = 'Bad' BEGIN SELECT RAISE(%2, 'Rejected'); END").arg(QLatin1String(CollectionManager::kSongsTable), rollback ? u"ROLLBACK"_s : u"ABORT"_s)));
+    }
+
+    QSignalSpy spy(&*backend_, &CollectionBackend::SongsChanged);
+    backend_->CompilationsNeedUpdating();
+
+    QSet<int> updated_ids;
+    const SongList songs = backend_->GetAllSongs();
+    for (const Song &song : songs) {
+      EXPECT_EQ(!rollback && song.title() != u"Bad"_s, song.compilation_detected());
+      if (song.compilation_detected()) updated_ids << song.id();
+    }
+
+    QSet<int> reported_ids;
+    for (const QList<QVariant> &arguments : std::as_const(spy)) {
+      const SongList reported_songs = arguments.at(0).value<SongList>();
+      for (const Song &song : reported_songs) {
+        reported_ids << song.id();
+      }
+    }
+    EXPECT_EQ(updated_ids, reported_ids);
+  }
 
 }
 
@@ -2257,6 +2370,48 @@ TEST_F(CollectionBackendTest, CueSheetSongsAreListedAsSeparateAlbum) {
       EXPECT_EQ(QList<QUrl>() << QUrl::fromLocalFile(u"/tmp/cue.flac"_s) << QUrl::fromLocalFile(u"/tmp/cue.flac"_s), album.urls);
     }
   }
+
+}
+
+// Regression test: the artist and album were joined with a dash, so different albums could be listed as one album with the files of both, and an embedded cover was saved to all of them.
+TEST_F(CollectionBackendTest, DifferentAlbumsAreNotListedAsOneAlbum) {
+
+  backend_->AddDirectory(u"/music"_s);
+
+  SongList songs;
+  const auto add_song = [&songs](const QString &filename, const QString &artist, const QString &album, const bool compilation) {
+    Song song = MakeDummySong(1);
+    song.set_title(filename);
+    song.set_artist(artist);
+    song.set_album(album);
+    song.set_compilation(compilation);
+    song.set_filetype(Song::FileType::FLAC);
+    song.set_url(QUrl::fromLocalFile(u"/music/"_s + filename));
+    songs << song;
+  };
+  add_song(u"1.flac"_s, u"A-B"_s, u"C"_s, false);
+  add_song(u"2.flac"_s, u"A"_s, u"B-C"_s, false);
+  // A compilation with the name of an artist who has songs without an album.
+  add_song(u"3.flac"_s, u"Artist"_s, ""_L1, false);
+  add_song(u"4.flac"_s, u"Other artist"_s, u"Artist"_s, true);
+  // Songs of the same album are still one album.
+  add_song(u"5.flac"_s, u"A"_s, u"B-C"_s, false);
+  backend_->AddOrUpdateSongs(songs);
+
+  const CollectionBackend::AlbumList albums = backend_->GetAllAlbums();
+  EXPECT_EQ(4, albums.count());
+
+  const auto album_urls = [&albums](const QString &album_artist, const QString &album) {
+    QList<QUrl> urls;
+    for (const CollectionBackend::Album &album_info : albums) {
+      if (album_info.album_artist == album_artist && album_info.album == album) urls << album_info.urls;
+    }
+    return urls;
+  };
+  EXPECT_EQ(QList<QUrl>() << QUrl::fromLocalFile(u"/music/1.flac"_s), album_urls(u"A-B"_s, u"C"_s));
+  EXPECT_EQ(QList<QUrl>() << QUrl::fromLocalFile(u"/music/2.flac"_s) << QUrl::fromLocalFile(u"/music/5.flac"_s), album_urls(u"A"_s, u"B-C"_s));
+  EXPECT_EQ(QList<QUrl>() << QUrl::fromLocalFile(u"/music/3.flac"_s), album_urls(u"Artist"_s, QString()));
+  EXPECT_EQ(QList<QUrl>() << QUrl::fromLocalFile(u"/music/4.flac"_s), album_urls(QString(), u"Artist"_s));
 
 }
 
