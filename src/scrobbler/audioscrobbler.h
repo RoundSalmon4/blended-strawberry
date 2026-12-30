@@ -70,6 +70,7 @@ class AudioScrobbler : public QObject {
   bool strip_remastered() const { return settings_->strip_remastered(); }
   const QList<Song::Source> &sources() const { return settings_->sources(); }
 
+  bool CanScrobble(const Song &song) const;
   void UpdateNowPlaying(const Song &song);
   void ClearPlaying();
   void Scrobble(const Song &song, const qint64 scrobble_point);
@@ -85,10 +86,15 @@ class AudioScrobbler : public QObject {
 
  Q_SIGNALS:
   void ErrorMessage(const QString &error);
+  void SwitchedOnWhilePlaying(const Song &song);
+
+ private:
+  void UpdateNowPlayingWhenSwitchedOn();
 
  private:
   SharedPtr<ScrobblerSettingsService> settings_;
   QMap<QString, SharedPtr<ScrobblerService>> services_;
+  Song song_playing_while_off_;
 
   Q_DISABLE_COPY(AudioScrobbler)
 };

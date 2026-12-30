@@ -95,6 +95,7 @@
 #include "core/urlhandlers.h"
 #include "constants/playlistsettings.h"
 #include "collection/collectionbackend.h"
+#include "collection/collectiondirectory.h"
 #include "collection/collectionmanager.h"
 #include "covermanager/albumcoverloader.h"
 #include "covermanager/currentalbumcoverloader.h"
@@ -2573,7 +2574,11 @@ TEST_F(PlaylistManagerTest, PlaylistsPanelOnlySavesAndCopiesPlaylists) {
 
   // Opens the context menu and returns the names of the actions shown, except the separators.
   const auto menu_actions = [&container]() {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 13, 0)
+    QContextMenuEvent event(QPoint(5, 5), container.mapToGlobal(QPoint(5, 5)));
+#else
     QContextMenuEvent event(QContextMenuEvent::Mouse, QPoint(5, 5), container.mapToGlobal(QPoint(5, 5)));
+#endif
     QCoreApplication::sendEvent(&container, &event);
     QStringList texts;
     QWidget *menu = QApplication::activePopupWidget();
@@ -2892,11 +2897,18 @@ TEST_F(PlaylistManagerTest, ContextMenuDoesNotCancelRenamingTab) {
     editor->selectAll();
     QApplication::clipboard()->setText(name);
 
+#if QT_VERSION >= QT_VERSION_CHECK(6, 13, 0)
+    QContextMenuEvent event(editor->rect().center(), editor->mapToGlobal(editor->rect().center()));
+#else
     QContextMenuEvent event(QContextMenuEvent::Mouse, editor->rect().center(), editor->mapToGlobal(editor->rect().center()));
+#endif
     QCoreApplication::sendEvent(editor, &event);
     QMenu *menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
     ASSERT_NE(nullptr, menu);
-    QAction *action_paste = menu->findChild<QAction*>(u"edit-paste"_s);
+    // Found by the text, which can have the shortcut after it, the object name is only set since Qt 6.8.
+    const QList<QAction*> actions = menu->actions();
+    const QList<QAction*>::const_iterator it = std::find_if(actions.cbegin(), actions.cend(), [](const QAction *action) { return action->text().startsWith(QLineEdit::tr("&Paste")); });
+    QAction *action_paste = it == actions.cend() ? nullptr : *it;
     if (action_paste) action_paste->trigger();
     menu->close();
     ASSERT_NE(nullptr, action_paste);
@@ -3195,6 +3207,118 @@ TEST_F(PlaylistManagerTest, SongsChangedWhileRestoringAreUpdated) {
   collection_backend_->AddOrUpdateSongs(SongList() << changed_song);
   EXPECT_EQ(1, playlist->collection_items(Song::Source::Collection, changed_song.id()).count());
   EXPECT_EQ(u"Changed later"_s, playlist->collection_items(Song::Source::Collection, changed_song.id()).value(0)->EffectiveMetadata().title());
+
+}
+
+// Regression test: a song moved to another collection directory kept its old path in the playlists, since only the songs with the same directory ID were updated.
+TEST_F(PlaylistManagerTest, SongsMovedToOtherCollectionDirectoryAreUpdated) {
+
+  WaitForOpenPlaylistsRestored();
+  ASSERT_TRUE(QDir().mkpath(temp_dir_.filePath(u"old"_s)));
+  ASSERT_TRUE(QDir().mkpath(temp_dir_.filePath(u"new"_s)));
+  collection_backend_->AddDirectory(temp_dir_.filePath(u"old"_s));
+  collection_backend_->AddDirectory(temp_dir_.filePath(u"new"_s));
+  const CollectionDirectoryList directories = collection_backend_->GetAllDirectories();
+  ASSERT_EQ(2, directories.count());
+  const int old_directory_id = directories.at(0).id;
+  const int new_directory_id = directories.at(1).id;
+
+  const auto old_url = [this](const QString &title) { return QUrl::fromLocalFile(temp_dir_.filePath(u"old/"_s + title + u".mp3"_s)); };
+  const auto new_url = [this](const QString &title) { return QUrl::fromLocalFile(temp_dir_.filePath(u"new/"_s + title + u".mp3"_s)); };
+  SongList songs;
+  for (const QString &title : {u"In playlist"_s, u"Removed"_s, u"Restoring"_s}) {
+    Song song(Song::Source::Collection);
+    song.Init(title, u"Artist"_s, u"Album"_s, 123);
+    song.set_directory_id(old_directory_id);
+    song.set_url(old_url(title));
+    song.set_filetype(Song::FileType::MPEG);
+    song.set_mtime(1);
+    song.set_ctime(1);
+    song.set_filesize(1);
+    songs << song;
+  }
+  collection_backend_->AddOrUpdateSongs(songs);
+  for (Song &song : songs) {
+    const SongList collection_songs = collection_backend_->GetSongsByUrl(song.url());
+    ASSERT_EQ(1, collection_songs.count());
+    song = collection_songs.first();
+  }
+  const auto move_song = [this, &new_url, new_directory_id](const Song &song) {
+    collection_backend_->SongPathChanged(song, QFileInfo(new_url(song.title()).toLocalFile()), new_directory_id);
+    QCoreApplication::processEvents();
+  };
+  const auto playlist_song = [](Playlist *playlist, const Song &song) {
+    const PlaylistItemPtrList items = playlist->collection_items(Song::Source::Collection, song.id());
+    return items.isEmpty() ? Song() : items.first()->EffectiveMetadata();
+  };
+
+  const int id = playlist_manager_->current_id();
+  Playlist *playlist = playlist_manager_->current();
+  PlaylistItemPtrList items;
+  for (const Song &song : std::as_const(songs)) items << PlaylistItem::NewFromSong(song);
+  playlist->InsertItems(items);
+
+  move_song(songs.at(0));
+  EXPECT_EQ(new_url(songs.at(0).title()), playlist_song(playlist, songs.at(0)).url());
+  EXPECT_EQ(new_directory_id, playlist_song(playlist, songs.at(0)).directory_id());
+
+  // Removed from the playlist when it's moved, and put back when the removal is undone.
+  ASSERT_TRUE(playlist->removeRows(1, 1));
+  move_song(songs.at(1));
+  playlist->undo_stack()->undo();
+  EXPECT_EQ(new_url(songs.at(1).title()), playlist_song(playlist, songs.at(1)).url());
+
+  // Moved after the items are read from the database, before they are inserted.
+  playlist->SavePending();
+  ASSERT_EQ(3, WaitForSavedItems(id).count());
+  RestartPlaylistManager();
+  playlist = playlist_manager_->playlist(id);
+  ASSERT_NE(nullptr, playlist);
+  ASSERT_TRUE(QThreadPool::globalInstance()->waitForDone(10000));
+  ASSERT_TRUE(playlist->is_restoring());
+  move_song(songs.at(2));
+  WaitForRestoreFinished(playlist);
+  ASSERT_EQ(3, playlist->rowCount(QModelIndex()));
+  EXPECT_EQ(new_url(songs.at(2).title()), playlist_song(playlist, songs.at(2)).url());
+
+}
+
+// The ID of a song removed with its collection directory is used again for a new song, which must not replace the removed song in the playlist.
+TEST_F(PlaylistManagerTest, NewSongWithIDOfRemovedSongDoesNotReplaceIt) {
+
+  WaitForOpenPlaylistsRestored();
+  collection_backend_->AddDirectory(temp_dir_.filePath(u"removed"_s));
+  collection_backend_->AddDirectory(temp_dir_.filePath(u"other"_s));
+  const CollectionDirectoryList directories = collection_backend_->GetAllDirectories();
+  ASSERT_EQ(2, directories.count());
+
+  const auto add_song = [this](const CollectionDirectory &directory, const QString &title) {
+    Song song(Song::Source::Collection);
+    song.Init(title, u"Artist"_s, u"Album"_s, 123);
+    song.set_directory_id(directory.id);
+    song.set_url(QUrl::fromLocalFile(directory.path + u'/' + title + u".mp3"_s));
+    song.set_filetype(Song::FileType::MPEG);
+    song.set_mtime(1);
+    song.set_ctime(1);
+    song.set_filesize(1);
+    collection_backend_->AddOrUpdateSongs(SongList() << song);
+    return collection_backend_->GetSongsByUrl(song.url()).value(0);
+  };
+
+  const Song removed_song = add_song(directories.at(0), u"Removed"_s);
+  Playlist *playlist = playlist_manager_->current();
+  playlist->InsertItems(PlaylistItemPtrList() << PlaylistItem::NewFromSong(removed_song));
+  collection_backend_->RemoveDirectory(directories.at(0));
+
+  Song new_song = add_song(directories.at(1), u"New"_s);
+  ASSERT_EQ(removed_song.id(), new_song.id());
+  new_song.set_genre(u"Genre"_s);
+  collection_backend_->AddOrUpdateSongs(SongList() << new_song);
+  QCoreApplication::processEvents();
+
+  ASSERT_EQ(1, playlist->rowCount(QModelIndex()));
+  EXPECT_EQ(u"Removed"_s, playlist->item_at(0)->EffectiveMetadata().title());
+  EXPECT_EQ(removed_song.url(), playlist->item_at(0)->EffectiveMetadata().url());
 
 }
 
@@ -3707,6 +3831,51 @@ TEST_F(PlaylistManagerTest, DeletedPlaylistStopsLoadingFiles) {
     EXPECT_TRUE(task_manager_->GetTasks().isEmpty());
     if (!delete_playlist) delete playlist;
   }
+
+}
+
+// Regression test: nothing happened when a file which isn't a song or a playlist was added, without telling why.
+TEST_F(PlaylistManagerTest, AddingOnlyUnsupportedFilesIsAnError) {
+
+  WaitForOpenPlaylistsRestored();
+
+  const QString text_filename = temp_dir_.filePath(u"notes.txt"_s);
+  const QString cover_filename = temp_dir_.filePath(u"cover.jpg"_s);
+  for (const QString &filename : {text_filename, cover_filename}) {
+    QFile file(filename);
+    ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+    ASSERT_EQ(4, file.write("text"));
+  }
+  const QString directory = temp_dir_.filePath(u"empty"_s);
+  ASSERT_TRUE(QDir().mkpath(directory));
+  const QString missing_filename = temp_dir_.filePath(u"missing.mp3"_s);
+
+  Playlist playlist(task_manager_, make_shared<UrlHandlers>(), playlist_backend_, collection_backend_, tagger_client_, 100);
+  const auto load = [this, &playlist](const QStringList &filenames, const QList<QUrl> &other_urls = QList<QUrl>()) {
+    QList<QUrl> urls = other_urls;
+    for (const QString &filename : filenames) urls << QUrl::fromLocalFile(filename);
+    QStringList errors;
+    QPointer<SongLoaderInserter> inserter = new SongLoaderInserter(task_manager_, tagger_client_, make_shared<UrlHandlers>(), collection_backend_);
+    QObject::connect(inserter, &SongLoaderInserter::Error, &playlist, [&errors](const QString &error) { errors << error; });
+    inserter->Load(&playlist, -1, false, false, false, urls);
+    EXPECT_TRUE(QTest::qWaitFor([&inserter]() { return inserter.isNull(); }, 10000));
+    return errors;
+  };
+
+  const QStringList text_errors = load(QStringList() << text_filename);
+  ASSERT_EQ(1, text_errors.count());
+  EXPECT_TRUE(text_errors.constFirst().contains(u"notes.txt"_s));
+  EXPECT_EQ(1, load(QStringList() << directory).count());
+  // There is one error for all of the files.
+  EXPECT_EQ(1, load(QStringList() << text_filename << cover_filename).count());
+  // The missing file is already an error.
+  EXPECT_EQ(1, load(QStringList() << text_filename << missing_filename).count());
+  EXPECT_EQ(QStringList(), load(QStringList()));
+  EXPECT_EQ(0, playlist.rowCount());
+
+  // The other files are skipped without an error when there are songs.
+  EXPECT_EQ(QStringList(), load(QStringList() << cover_filename, QList<QUrl>() << QUrl(u"tidal:1"_s)));
+  EXPECT_EQ(1, playlist.rowCount());
 
 }
 

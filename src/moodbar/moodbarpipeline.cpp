@@ -66,6 +66,8 @@ MoodbarPipeline::MoodbarPipeline(const QUrl &url, QObject *parent)
       error_received_(false),
       finished_(false) {}
 
+// Calls the callback once in the thread of the context object when the pipeline finished, also when it finished already.
+// Connecting to Finished directly misses the signal when the pipeline finished before connecting.
 void MoodbarPipeline::NotifyFinished(QObject *context, const std::function<void()> &callback) {
 
   // The callback is only called once, it can be called both by the signal and below when the pipeline finished while connecting.
@@ -208,7 +210,7 @@ void MoodbarPipeline::ReportError(GstMessage *msg) {
   gst_message_parse_error(msg, &error, &debugs);
   QString message;
   if (error) {
-    message = QString::fromLocal8Bit(error->message);
+    message = QString::fromUtf8(error->message);
     g_error_free(error);
   }
   g_free(debugs);

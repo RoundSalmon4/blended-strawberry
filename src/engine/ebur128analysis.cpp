@@ -521,7 +521,7 @@ std::optional<EBUR128Measures> EBUR128AnalysisImpl::Compute(const Song &song) {
       gchar *debugs = nullptr;
       gst_message_parse_error(msg, &error, &debugs);
       if (error) {
-        QString message = QString::fromLocal8Bit(error->message);
+        QString message = QString::fromUtf8(error->message);
         g_error_free(error);
         qLog(Debug) << "Error processing " << song.url() << ":" << message;
       }
@@ -555,6 +555,10 @@ std::optional<EBUR128Measures> EBUR128AnalysisImpl::Compute(const Song &song) {
 
 }  // namespace
 
+// Performs an EBU R 128 analysis on the given song.
+// Returns `std::nullopt` if the analysis fails.
+//
+// This method is blocking, so you want to call it in another thread.
 std::optional<EBUR128Measures> EBUR128Analysis::Compute(const Song &song) {
 
   Q_ASSERT(QThread::currentThread() != qApp->thread());

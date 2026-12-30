@@ -21,6 +21,8 @@
 
 #include <memory>
 #include <functional>
+#include <algorithm>
+#include <utility>
 #include <optional>
 
 #include "gtest_include.h"
@@ -281,8 +283,6 @@ TEST_F(CollectionBackendTest, SubdirsForExistingDirectoryAreAdded) {
 
 }
 
-TEST_F(CollectionBackendTest, GetAlbumArtNonExistent) {}
-
 // A song which can't be added is skipped, the other songs of the batch are still added.
 TEST_F(CollectionBackendTest, AddOrUpdateSongsSkipsFailedSong) {
 
@@ -376,6 +376,95 @@ TEST_F(CollectionBackendTest, DeleteSongsIsNotReportedWhenCommitFails) {
 
 }
 
+// Regression test: the directory was reported as removed when the commit failed, so it was gone from the settings and not watched anymore, but it was still in the database.
+TEST_F(CollectionBackendTest, RemoveDirectoryIsNotReportedWhenCommitFails) {
+
+  backend_->AddDirectory(u"/tmp"_s);
+  const CollectionDirectoryList dirs = backend_->GetAllDirectories();
+  ASSERT_EQ(1, dirs.count());
+  ASSERT_NO_FATAL_FAILURE(FailCommitOnChangedSong(database_));
+  {
+    QSqlDatabase db(database_->Connect());
+    QSqlQuery q(db);
+    ASSERT_TRUE(q.exec(QStringLiteral("CREATE TRIGGER fail_commit_on_delete_directory AFTER DELETE ON %1 BEGIN INSERT INTO commit_child (parent_id) VALUES (1); END").arg(QLatin1String(CollectionManager::kDirsTable))));
+  }
+
+  QSignalSpy spy(&*backend_, &CollectionBackend::DirectoryDeleted);
+  backend_->RemoveDirectory(dirs.constFirst());
+
+  EXPECT_EQ(0, spy.count());
+  EXPECT_EQ(1, backend_->GetAllDirectories().count());
+
+}
+
+// Regression test: the songs were deleted before the directory in a transaction of their own, so they were lost when the directory could not be removed.
+TEST_F(CollectionBackendTest, RemoveDirectoryKeepsSongsWhenDirectoryIsNotRemoved) {
+
+  backend_->AddDirectory(u"/tmp"_s);
+  backend_->AddDirectory(u"/other"_s);
+  const CollectionDirectoryList dirs = backend_->GetAllDirectories();
+  ASSERT_EQ(2, dirs.count());
+  ASSERT_EQ(u"/tmp"_s, dirs.at(0).path);
+  Song other_song = MakeDummySong(dirs.at(1).id);
+  other_song.set_url(QUrl::fromLocalFile(u"/other/song.flac"_s));
+  backend_->AddOrUpdateSongs(SongList() << MakeDummySong(dirs.at(0).id) << other_song);
+  ASSERT_EQ(2, backend_->GetAllSongs().count());
+
+  QSqlDatabase db(database_->Connect());
+  {
+    QSqlQuery q(db);
+    ASSERT_TRUE(q.exec(QStringLiteral("CREATE TRIGGER reject_delete_directory BEFORE DELETE ON %1 BEGIN SELECT RAISE(ABORT, 'Rejected'); END").arg(QLatin1String(CollectionManager::kDirsTable))));
+  }
+
+  QSignalSpy songs_spy(&*backend_, &CollectionBackend::SongsDeleted);
+  QSignalSpy directory_spy(&*backend_, &CollectionBackend::DirectoryDeleted);
+  backend_->RemoveDirectory(dirs.at(0));
+
+  EXPECT_EQ(0, songs_spy.count());
+  EXPECT_EQ(0, directory_spy.count());
+  EXPECT_EQ(2, backend_->GetAllDirectories().count());
+  EXPECT_EQ(2, backend_->GetAllSongs().count());
+
+  // When the directory can be removed, only its songs are deleted.
+  {
+    QSqlQuery q(db);
+    ASSERT_TRUE(q.exec(u"DROP TRIGGER reject_delete_directory"_s));
+  }
+  songs_spy.clear();
+  directory_spy.clear();
+  backend_->RemoveDirectory(dirs.at(0));
+
+  ASSERT_EQ(1, songs_spy.count());
+  EXPECT_EQ(1, songs_spy.at(0).at(0).value<SongList>().count());
+  EXPECT_EQ(1, directory_spy.count());
+  EXPECT_EQ(1, backend_->GetAllDirectories().count());
+  const SongList songs = backend_->GetAllSongs();
+  ASSERT_EQ(1, songs.count());
+  EXPECT_EQ(other_song.url(), songs.constFirst().url());
+
+}
+
+// Regression test: the directory was removed when its songs could not be deleted, so the songs were kept without a directory.
+TEST_F(CollectionBackendTest, RemoveDirectoryKeepsDirectoryWhenSongsAreNotDeleted) {
+
+  backend_->AddDirectory(u"/tmp"_s);
+  const CollectionDirectoryList dirs = backend_->GetAllDirectories();
+  ASSERT_EQ(1, dirs.count());
+  backend_->AddOrUpdateSongs(SongList() << MakeDummySong(dirs.constFirst().id));
+  ASSERT_EQ(1, backend_->GetAllSongs().count());
+  ASSERT_NO_FATAL_FAILURE(FailCommitOnChangedSong(database_));
+
+  QSignalSpy songs_spy(&*backend_, &CollectionBackend::SongsDeleted);
+  QSignalSpy directory_spy(&*backend_, &CollectionBackend::DirectoryDeleted);
+  backend_->RemoveDirectory(dirs.constFirst());
+
+  EXPECT_EQ(0, songs_spy.count());
+  EXPECT_EQ(0, directory_spy.count());
+  EXPECT_EQ(1, backend_->GetAllDirectories().count());
+  EXPECT_EQ(1, backend_->GetAllSongs().count());
+
+}
+
 TEST_F(CollectionBackendTest, MarkSongsUnavailableIsNotReportedWhenCommitFails) {
 
   backend_->AddDirectory(u"/tmp"_s);
@@ -454,6 +543,63 @@ TEST_F(CollectionBackendTest, CompilationsNeedUpdatingIsNotReportedWhenCommitFai
 
 }
 
+// Regression test: a song changed by a scan was not in the detected compilation anymore until the compilations were updated, which is only done after all directories are scanned.
+TEST_F(CollectionBackendTest, ScannedSongsStayInDetectedCompilation) {
+
+  backend_->AddDirectory(u"/tmp"_s);
+  backend_->AddOrUpdateSongs(MakeCompilationSongs());
+  backend_->CompilationsNeedUpdating();
+  const SongList previous_songs = backend_->GetAllSongs();
+  ASSERT_EQ(3, previous_songs.count());
+
+  // The songs read from the files don't have it set.
+  SongList scanned_songs;
+  for (const Song &previous_song : previous_songs) {
+    ASSERT_TRUE(previous_song.compilation_detected());
+    Song scanned_song(previous_song);
+    scanned_song.set_genre(u"New genre"_s);
+    scanned_song.set_compilation_detected(false);
+    scanned_songs << scanned_song;
+  }
+
+  {
+    QSignalSpy spy(&*backend_, &CollectionBackend::SongsChanged);
+    backend_->AddOrUpdateScannedSongs(scanned_songs, previous_songs);
+    ASSERT_EQ(1, spy.count());
+    const SongList changed_songs = spy.at(0).at(0).value<SongList>();
+    ASSERT_EQ(3, changed_songs.count());
+    for (const Song &song : changed_songs) {
+      EXPECT_EQ(u"New genre"_s, song.genre());
+      EXPECT_TRUE(song.is_compilation());
+      EXPECT_TRUE(backend_->GetSongById(song.id()).compilation_detected());
+    }
+
+    // The compilation is the same, so nothing is changed when the scan is finished.
+    backend_->CompilationsNeedUpdating();
+    EXPECT_EQ(1, spy.count());
+  }
+
+  // A scanned song which wasn't matched to the song in the collection by the scan.
+  Song unmatched_song(scanned_songs.at(0));
+  unmatched_song.set_id(-1);
+  backend_->AddOrUpdateSongs(SongList() << unmatched_song);
+  ASSERT_EQ(3, backend_->GetAllSongs().count());
+  EXPECT_TRUE(backend_->GetSongById(scanned_songs.at(0).id()).compilation_detected());
+
+  // Songs with another album or without an album are not in the compilation anymore.
+  scanned_songs[0].set_album(u"Another album"_s);
+  scanned_songs[1].set_album(QString());
+  backend_->AddOrUpdateScannedSongs(scanned_songs, previous_songs);
+  EXPECT_FALSE(backend_->GetSongById(scanned_songs.at(0).id()).compilation_detected());
+  EXPECT_FALSE(backend_->GetSongById(scanned_songs.at(1).id()).compilation_detected());
+  EXPECT_TRUE(backend_->GetSongById(scanned_songs.at(2).id()).compilation_detected());
+
+  // Only one artist is left.
+  backend_->CompilationsNeedUpdating();
+  EXPECT_FALSE(backend_->GetSongById(scanned_songs.at(2).id()).compilation_detected());
+
+}
+
 // Only the songs which were updated are reported, none when the failure ended the whole transaction.
 TEST_F(CollectionBackendTest, CompilationsNeedUpdatingOnlyReportsUpdatedSongs) {
 
@@ -511,6 +657,77 @@ TEST_F(CollectionBackendTest, DeleteSongsIsNotReportedWithoutTransaction) {
 
 }
 
+// Regression test: the changes were still made when the transaction could not be started, without telling the views about them.
+TEST_F(CollectionBackendTest, NothingIsChangedWithoutTransaction) {
+
+  backend_->AddDirectory(u"/tmp"_s);
+  Song song = MakeDummySong(1);
+  song.set_title(u"Title"_s);
+  song.set_url(QUrl::fromLocalFile(u"/tmp/song.flac"_s));
+  backend_->AddOrUpdateSongs(SongList() << song);
+  const CollectionSubdirectory subdir = Subdir(1, u"/tmp/album"_s);
+  backend_->AddOrUpdateSubdirs(CollectionSubdirectoryList() << subdir);
+  ASSERT_EQ(1, backend_->GetAllSongs().count());
+  ASSERT_EQ(1, backend_->SubdirsInDirectory(1).count());
+
+  Song changed_song = backend_->GetAllSongs().constFirst();
+  changed_song.set_title(u"Changed"_s);
+  changed_song.set_lyrics(u"Lyrics"_s);
+  Song new_song = MakeDummySong(1);
+  new_song.set_url(QUrl::fromLocalFile(u"/tmp/new.flac"_s));
+
+  QSignalSpy spy_added(&*backend_, &CollectionBackend::SongsAdded);
+  QSignalSpy spy_changed(&*backend_, &CollectionBackend::SongsChanged);
+  QSignalSpy spy_reset(&*backend_, &CollectionBackend::DatabaseReset);
+
+  // Another transaction can't be started while this one is open.
+  // It's committed, so changes made without a transaction would be kept.
+  QSqlDatabase db(database_->Connect());
+  const auto call_without_transaction = [this, &db](const std::function<void()> &function) {
+    ASSERT_TRUE(db.transaction());
+    function();
+    ASSERT_TRUE(db.commit());
+    const SongList songs = backend_->GetAllSongs();
+    ASSERT_EQ(1, songs.count());
+    EXPECT_EQ(u"Title"_s, songs.constFirst().title());
+    EXPECT_TRUE(songs.constFirst().lyrics().isEmpty());
+    EXPECT_FALSE(songs.constFirst().art_embedded());
+    const CollectionSubdirectoryList subdirs = backend_->SubdirsInDirectory(1);
+    ASSERT_EQ(1, subdirs.count());
+    EXPECT_EQ(u"/tmp/album"_s, subdirs.constFirst().path);
+  };
+
+  {
+    SCOPED_TRACE("AddOrUpdateSubdirs");
+    call_without_transaction([this]() { backend_->AddOrUpdateSubdirs(CollectionSubdirectoryList() << Subdir(1, u"/tmp/new"_s)); });
+  }
+  {
+    SCOPED_TRACE("UpdateEmbeddedAlbumArtByUrls");
+    call_without_transaction([this, &song]() { backend_->UpdateEmbeddedAlbumArtByUrls(QList<QUrl>() << song.url(), true); });
+  }
+  {
+    SCOPED_TRACE("UpdateSongsLyrics");
+    call_without_transaction([this, &changed_song]() { backend_->UpdateSongsLyrics(SongList() << changed_song, SongList()); });
+  }
+  {
+    SCOPED_TRACE("AddOrUpdateSongs");
+    call_without_transaction([this, &changed_song, &new_song]() { backend_->AddOrUpdateSongs(SongList() << changed_song << new_song); });
+  }
+  {
+    SCOPED_TRACE("DeleteSubdirs");
+    call_without_transaction([this, &subdir]() { backend_->DeleteSubdirs(CollectionSubdirectoryList() << subdir); });
+  }
+  {
+    SCOPED_TRACE("DeleteAll");
+    call_without_transaction([this]() { backend_->DeleteAll(); });
+  }
+
+  EXPECT_EQ(0, spy_added.count());
+  EXPECT_EQ(0, spy_changed.count());
+  EXPECT_EQ(0, spy_reset.count());
+
+}
+
 // Test adding a single song to the database, then getting various information back about it.
 // Regression test: when some of the songs of a streaming service could not be fetched, the songs missing from the results were deleted.
 TEST_F(CollectionBackendTest, UpdateSongsBySongIDKeepsMissingSongs) {
@@ -538,6 +755,92 @@ TEST_F(CollectionBackendTest, UpdateSongsBySongIDKeepsMissingSongs) {
   const SongList all_songs = backend_->GetAllSongs();
   ASSERT_EQ(1, all_songs.count());
   EXPECT_EQ(u"First"_s, all_songs.first().song_id());
+
+}
+
+// Regression test: refreshing the songs of a streaming service cleared the cover set by the user, the service doesn't have it, so the songs also looked changed.
+TEST_F(CollectionBackendTest, UpdateSongsBySongIDKeepsManualCover) {
+
+  Song song(Song::Source::Subsonic);
+  song.set_song_id(u"song"_s);
+  song.set_title(u"Title"_s);
+  song.set_artist(u"Artist"_s);
+  song.set_album(u"Album"_s);
+  song.set_url(QUrl(u"subsonic:song"_s));
+  song.set_directory_id(0);
+  song.set_art_automatic(QUrl(u"https://localhost/cover"_s));
+  SongMap songs;
+  songs.insert(song.song_id(), song);
+  backend_->UpdateSongsBySongID(songs);
+  ASSERT_EQ(1, backend_->GetAllSongs().count());
+  const int id = backend_->GetAllSongs().constFirst().id();
+
+  const QUrl cover_url = QUrl::fromLocalFile(u"/tmp/cover.jpg"_s);
+  backend_->UpdateManualAlbumArt(song.effective_albumartist(), song.album(), song.disc(), cover_url);
+  ASSERT_EQ(cover_url, backend_->GetSongById(id).art_manual());
+
+  // Nothing changed on the server.
+  QSignalSpy changed_spy(&*backend_, &CollectionBackend::SongsChanged);
+  backend_->UpdateSongsBySongID(songs);
+  EXPECT_EQ(0, changed_spy.count());
+  EXPECT_EQ(cover_url, backend_->GetSongById(id).art_manual());
+
+  // The song and its cover were changed on the server.
+  song.set_title(u"New title"_s);
+  song.set_art_automatic(QUrl(u"https://localhost/newcover"_s));
+  songs.insert(song.song_id(), song);
+  changed_spy.clear();
+  backend_->UpdateSongsBySongID(songs);
+  ASSERT_EQ(1, changed_spy.count());
+  const SongList changed_songs = changed_spy.at(0).at(0).value<SongList>();
+  ASSERT_EQ(1, changed_songs.count());
+  EXPECT_EQ(id, changed_songs.at(0).id());
+  EXPECT_EQ(cover_url, changed_songs.at(0).art_manual());
+  const Song stored_song = backend_->GetSongById(id);
+  EXPECT_EQ(u"New title"_s, stored_song.title());
+  EXPECT_EQ(song.art_automatic(), stored_song.art_automatic());
+  EXPECT_EQ(cover_url, stored_song.art_manual());
+
+}
+
+// Regression test: adding a song of a streaming service to the favorites again cleared its manual cover.
+TEST_F(CollectionBackendTest, AddOrUpdateSongsWithSongIDKeepsManualCover) {
+
+  Song song(Song::Source::Tidal);
+  song.set_song_id(u"song"_s);
+  song.set_title(u"Title"_s);
+  song.set_artist(u"Artist"_s);
+  song.set_album(u"Album"_s);
+  song.set_url(QUrl(u"tidal:song"_s));
+  song.set_directory_id(0);
+  song.set_art_automatic(QUrl(u"https://localhost/cover"_s));
+
+  CollectionBackend backend;
+  backend.Init(database_, nullptr, Song::Source::Tidal, u"tidal_songs"_s);
+  backend.AddOrUpdateSongs(SongList() << song);
+  ASSERT_EQ(1, backend.GetAllSongs().count());
+  const int id = backend.GetAllSongs().constFirst().id();
+
+  const QUrl cover_url = QUrl::fromLocalFile(u"/tmp/cover.jpg"_s);
+  backend.UpdateManualAlbumArt(song.effective_albumartist(), song.album(), song.disc(), cover_url);
+  ASSERT_EQ(cover_url, backend.GetSongById(id).art_manual());
+
+  // The song from the search has no manual cover, and its title was changed on the server.
+  song.set_title(u"New title"_s);
+  QSignalSpy added_spy(&backend, &CollectionBackend::SongsAdded);
+  QSignalSpy changed_spy(&backend, &CollectionBackend::SongsChanged);
+  backend.AddOrUpdateSongs(SongList() << song);
+  EXPECT_EQ(0, added_spy.count());
+  ASSERT_EQ(1, changed_spy.count());
+  const SongList changed_songs = changed_spy.at(0).at(0).value<SongList>();
+  ASSERT_EQ(1, changed_songs.count());
+  EXPECT_EQ(id, changed_songs.at(0).id());
+  EXPECT_EQ(cover_url, changed_songs.at(0).art_manual());
+  ASSERT_EQ(1, backend.GetAllSongs().count());
+  const Song stored_song = backend.GetSongById(id);
+  EXPECT_EQ(u"New title"_s, stored_song.title());
+  EXPECT_EQ(song.art_automatic(), stored_song.art_automatic());
+  EXPECT_EQ(cover_url, stored_song.art_manual());
 
 }
 
@@ -744,17 +1047,6 @@ TEST_F(SingleSong, GetAlbumsByArtist) {
 
 }
 
-TEST_F(SingleSong, GetAlbumArt) {
-
-  AddDummySong();
-  if (HasFatalFailure()) return;
-
-  CollectionBackend::Album album = backend_->GetAlbumArt(u"Artist"_s, u"Album"_s);
-  EXPECT_EQ(song_.album(), album.album);
-  EXPECT_EQ(song_.effective_albumartist(), album.album_artist);
-
-}
-
 TEST_F(SingleSong, GetSongs) {
 
   AddDummySong();
@@ -802,14 +1094,14 @@ TEST_F(SingleSong, UpdateEmbeddedAlbumArtKeepsArtUnset) {
   AddDummySong();
   if (HasFatalFailure()) return;
 
-  backend_->UnsetAlbumArt(song_.effective_albumartist(), song_.album());
-  backend_->UpdateEmbeddedAlbumArt(song_.effective_albumartist(), song_.album(), false);
+  backend_->UnsetAlbumArt(song_.effective_albumartist(), song_.album(), song_.disc());
+  backend_->UpdateEmbeddedAlbumArt(song_.effective_albumartist(), song_.album(), song_.disc(), false);
   Song song = backend_->GetSongById(1);
   EXPECT_FALSE(song.art_embedded());
   EXPECT_TRUE(song.art_unset());
 
   // Embedding a cover sets the cover again.
-  backend_->UpdateEmbeddedAlbumArt(song_.effective_albumartist(), song_.album(), true);
+  backend_->UpdateEmbeddedAlbumArt(song_.effective_albumartist(), song_.album(), song_.disc(), true);
   song = backend_->GetSongById(1);
   EXPECT_TRUE(song.art_embedded());
   EXPECT_FALSE(song.art_unset());
@@ -1151,6 +1443,35 @@ TEST_F(SingleSong, MarkSongsUnavailableUpdatesLastSeen) {
 
 }
 
+// Regression test: the songs which were made available again were reported as the scan read them, so changes made during the scan, like the play count, were not shown.
+TEST_F(SingleSong, MarkSongsAvailableReportsCurrentSongs) {
+
+  AddDummySong();
+  if (HasFatalFailure()) return;
+
+  backend_->MarkSongsUnavailable(SongList() << backend_->GetSongById(1));
+  const Song scanned_song = backend_->GetSongById(1);
+  ASSERT_TRUE(scanned_song.is_valid());
+  ASSERT_TRUE(scanned_song.unavailable());
+  ASSERT_EQ(0U, scanned_song.playcount());
+
+  // The song is played and rated after the scan read it.
+  backend_->IncrementPlayCount(1);
+  backend_->UpdateSongRating(1, 0.8F);
+
+  QSignalSpy spy(&*backend_, &CollectionBackend::SongsAdded);
+  backend_->MarkSongsUnavailable(SongList() << scanned_song, false);
+
+  ASSERT_EQ(1, spy.count());
+  const SongList songs = spy.at(0).at(0).value<SongList>();
+  ASSERT_EQ(1, songs.count());
+  EXPECT_EQ(1, songs.at(0).id());
+  EXPECT_FALSE(songs.at(0).unavailable());
+  EXPECT_EQ(1U, songs.at(0).playcount());
+  EXPECT_FLOAT_EQ(0.8F, songs.at(0).rating());
+
+}
+
 // Regression test: a song moved to the path of another song, like when a file is overwritten by organizing, couldn't be updated, the URL is unique, so the song kept the old path, and its statistics were lost.
 TEST_F(CollectionBackendTest, SongMovedToPathOfOtherSongReplacesIt) {
 
@@ -1363,6 +1684,145 @@ TEST_F(SingleSong, ScannedSongKeepsUserSetDataChangedDuringScan) {
   ASSERT_EQ(1, changed_songs.count());
   EXPECT_EQ(1U, changed_songs[0].playcount());
   EXPECT_FLOAT_EQ(0.8F, changed_songs[0].rating());
+
+}
+
+// Regression test: a song which was moved during the scan, like by organize, got the old path back when the scan was finished.
+TEST_F(SingleSong, ScannedSongMovedDuringScanKeepsNewPath) {
+
+  AddDummySong();
+  if (HasFatalFailure()) return;
+
+  const Song previous_song = backend_->GetSongById(1);
+  ASSERT_TRUE(previous_song.is_valid());
+
+  Song scanned_song(previous_song);
+  scanned_song.set_title(u"New title"_s);
+
+  backend_->SongPathChanged(previous_song, QFileInfo(u"/tmp/moved.flac"_s), std::nullopt);
+
+  QSignalSpy changed_spy(&*backend_, &CollectionBackend::SongsChanged);
+  backend_->AddOrUpdateScannedSongs(SongList() << scanned_song, SongList() << previous_song);
+  EXPECT_EQ(0, changed_spy.count());
+  EXPECT_EQ(QUrl::fromLocalFile(u"/tmp/moved.flac"_s), backend_->GetSongById(1).url());
+
+  // A scan which found the song at the new path updates it, also when it started before the path was changed.
+  scanned_song.set_url(QUrl::fromLocalFile(u"/tmp/moved.flac"_s));
+  backend_->AddOrUpdateScannedSongs(SongList() << scanned_song, SongList() << previous_song);
+  EXPECT_EQ(1, changed_spy.count());
+  EXPECT_EQ(QUrl::fromLocalFile(u"/tmp/moved.flac"_s), backend_->GetSongById(1).url());
+  EXPECT_EQ(u"New title"_s, backend_->GetSongById(1).title());
+
+}
+
+// Regression test: a song which was moved during the scan, like by organize, was deleted when the scan didn't find it at the old path.
+TEST_F(SingleSong, MissingSongMovedDuringScanIsNotDeleted) {
+
+  AddDummySong();
+  if (HasFatalFailure()) return;
+
+  const Song song_before_move = backend_->GetSongById(1);
+  ASSERT_TRUE(song_before_move.is_valid());
+  backend_->SongPathChanged(song_before_move, QFileInfo(u"/tmp/moved.flac"_s), std::nullopt);
+
+  QSignalSpy deleted_spy(&*backend_, &CollectionBackend::SongsDeleted);
+  backend_->DeleteMissingSongs(SongList() << song_before_move);
+  EXPECT_EQ(0, deleted_spy.count());
+  const Song moved_song = backend_->GetSongById(1);
+  ASSERT_TRUE(moved_song.is_valid());
+
+  // It's deleted when it's missing at the path it has now.
+  backend_->DeleteMissingSongs(SongList() << moved_song);
+  ASSERT_EQ(1, deleted_spy.count());
+  EXPECT_EQ(1, deleted_spy.at(0).at(0).value<SongList>().count());
+  EXPECT_FALSE(backend_->GetSongById(1).is_valid());
+
+}
+
+// What was edited is saved, and the other changes to the song while it was edited are kept.
+TEST_F(SingleSong, EditedSongKeepsChangesWhileEdited) {
+
+  AddDummySong();
+  if (HasFatalFailure()) return;
+
+  backend_->UpdateSongRating(1, 0.4F);
+  backend_->IncrementPlayCount(1);
+  const Song previous_song = backend_->GetSongById(1);
+  ASSERT_TRUE(previous_song.is_valid());
+  ASSERT_EQ(Song::StorageType::None, previous_song.synced_lyrics_storage_type());
+
+  // Played, rated, analyzed and moved while it's edited.
+  Song changed_song = previous_song;
+  changed_song.set_playcount(5);
+  changed_song.set_skipcount(2);
+  changed_song.set_lastplayed(previous_song.lastplayed() + 100);
+  changed_song.set_rating(0.8F);
+  changed_song.set_fingerprint(u"fingerprint"_s);
+  changed_song.set_ebur128_integrated_loudness_lufs(-14.0);
+  changed_song.set_art_manual(QUrl(u"file:///cover.jpg"_s));
+  changed_song.set_compilation_on(true);
+  changed_song.set_synced_lyrics(u"[00:01.00]Synced lyrics"_s);
+  changed_song.set_synced_lyrics_storage_type(Song::StorageType::Database);
+  backend_->AddOrUpdateSongs(SongList() << changed_song);
+  backend_->SongPathChanged(previous_song, QFileInfo(u"/tmp/moved.flac"_s), std::nullopt);
+
+  Song edited_song = previous_song;
+  edited_song.set_title(u"New title"_s);
+  // Preselected by the editor.
+  edited_song.set_synced_lyrics_storage_type(Song::StorageType::Tag);
+  QSignalSpy changed_spy(&*backend_, &CollectionBackend::SongsChanged);
+  backend_->UpdateEditedSongs(SongList() << edited_song, SongList() << previous_song);
+
+  Song song = backend_->GetSongById(1);
+  EXPECT_EQ(u"New title"_s, song.title());
+  EXPECT_EQ(QUrl::fromLocalFile(u"/tmp/moved.flac"_s), song.url());
+  EXPECT_EQ(5U, song.playcount());
+  EXPECT_EQ(2U, song.skipcount());
+  EXPECT_EQ(previous_song.lastplayed() + 100, song.lastplayed());
+  EXPECT_FLOAT_EQ(0.8F, song.rating());
+  EXPECT_EQ(u"fingerprint"_s, song.fingerprint());
+  EXPECT_EQ(std::optional<double>(-14.0), song.ebur128_integrated_loudness_lufs());
+  EXPECT_EQ(QUrl(u"file:///cover.jpg"_s), song.art_manual());
+  EXPECT_TRUE(song.compilation_on());
+  EXPECT_EQ(u"[00:01.00]Synced lyrics"_s, song.synced_lyrics());
+  EXPECT_EQ(Song::StorageType::Database, song.synced_lyrics_storage_type());
+
+  // The models are updated with the kept changes too.
+  ASSERT_EQ(1, changed_spy.count());
+  const SongList changed_songs = changed_spy.at(0).at(0).value<SongList>();
+  ASSERT_EQ(1, changed_songs.count());
+  EXPECT_EQ(5U, changed_songs.first().playcount());
+
+  // The rating, the cover, the lyrics and resetting the play statistics are saved when they were edited, also when they were changed in the meantime.
+  edited_song = previous_song;
+  edited_song.set_playcount(0);
+  edited_song.set_lastplayed(-1);
+  edited_song.set_rating(0.2F);
+  edited_song.set_art_manual(QUrl(u"file:///edited.jpg"_s));
+  edited_song.set_synced_lyrics(u"[00:01.00]Edited lyrics"_s);
+  edited_song.set_synced_lyrics_storage_type(Song::StorageType::Database);
+  backend_->UpdateEditedSongs(SongList() << edited_song, SongList() << previous_song);
+
+  song = backend_->GetSongById(1);
+  EXPECT_EQ(0U, song.playcount());
+  EXPECT_EQ(-1, song.lastplayed());
+  EXPECT_FLOAT_EQ(0.2F, song.rating());
+  EXPECT_EQ(QUrl(u"file:///edited.jpg"_s), song.art_manual());
+  EXPECT_EQ(u"[00:01.00]Edited lyrics"_s, song.synced_lyrics());
+
+}
+
+// A song which was deleted while it was edited is not added again.
+TEST_F(SingleSong, EditedSongDeletedWhileEditedIsNotAdded) {
+
+  AddDummySong();
+  if (HasFatalFailure()) return;
+
+  const Song song = backend_->GetSongById(1);
+  ASSERT_TRUE(song.is_valid());
+  backend_->DeleteSongs(SongList() << song);
+  backend_->UpdateEditedSongs(SongList() << song, SongList() << song);
+  EXPECT_TRUE(backend_->GetAllSongs().isEmpty());
 
 }
 
@@ -2033,7 +2493,7 @@ TEST_F(ChangeDirPath, RewritesSongPaths) {
   }
 
   // Move the directory to a new mount point.
-  backend_->ChangeDirPath(1, u"/mnt/music"_s, u"/mnt/newmusic"_s);
+  EXPECT_TRUE(backend_->ChangeDirPath(1, u"/mnt/music"_s, u"/mnt/newmusic"_s));
 
   // The song's url must be rewritten to the new path. If ChangeDirPath's UPDATE fails the transaction rolls back and the url stays unchanged - which is what this test guards against.
   {
@@ -2087,6 +2547,26 @@ TEST_F(ChangeDirPath, RewritesCueSheetAndCoverPaths) {
   EXPECT_EQ(u"/mnt/newmusic/album/album.cue"_s, songs[0].cue_path());
   EXPECT_EQ(QUrl::fromLocalFile(u"/mnt/newmusic/album/manual.jpg"_s), songs[0].art_manual());
   EXPECT_EQ(QUrl::fromLocalFile(u"/mnt/newmusic/album/cover.jpg"_s), songs[0].art_automatic());
+
+}
+
+// Regression test: a failed commit was not reported, so the device was scanned with the old path.
+TEST_F(ChangeDirPath, ReturnsFalseWhenCommitFails) {
+
+  Song song = MakeDummySong(1);
+  song.set_url(QUrl::fromLocalFile(u"/mnt/music/album/song.flac"_s));
+  backend_->AddOrUpdateSongs(SongList() << song);
+  ASSERT_NO_FATAL_FAILURE(FailCommitOnChangedSong(database_));
+
+  EXPECT_FALSE(backend_->ChangeDirPath(1, u"/mnt/music"_s, u"/mnt/newmusic"_s));
+
+  // Nothing is changed.
+  const CollectionDirectoryList dirs = backend_->GetAllDirectories();
+  ASSERT_EQ(1, dirs.count());
+  EXPECT_EQ(u"/mnt/music"_s, dirs.constFirst().path);
+  const SongList songs = backend_->FindSongsInDirectory(1);
+  ASSERT_EQ(1, songs.count());
+  EXPECT_EQ(song.url(), songs.constFirst().url());
 
 }
 
@@ -2160,6 +2640,39 @@ TEST_F(CollectionBackendTest, ChangeDirPathWithNonBmpCharacters) {
   const SongList songs = backend_->FindSongsInDirectory(1);
   ASSERT_EQ(1, songs.count());
   EXPECT_EQ(QUrl::fromLocalFile(u"/mnt/newmusic/album/song.flac"_s), songs[0].url());
+
+}
+
+// Regression test: a song which was moved during a scan got the modification time of the file the scan found at its old path.
+TEST_F(CollectionBackendTest, UpdateMTimesOnlyKeepsMTimeOfMovedSong) {
+
+  backend_->AddDirectory(u"/tmp"_s);
+  Song moved_song = MakeDummySong(1);
+  moved_song.set_url(QUrl::fromLocalFile(u"/tmp/old/song.flac"_s));
+  // The URL is stored percent-encoded.
+  Song other_song = MakeDummySong(1);
+  other_song.set_url(QUrl::fromLocalFile(u"/tmp/\u00C6 & # 100%/song.flac"_s));
+  backend_->AddOrUpdateSongs(SongList() << moved_song << other_song);
+
+  // The songs as the scan found them.
+  SongList scanned_songs = backend_->GetAllSongs();
+  ASSERT_EQ(2, scanned_songs.count());
+  for (Song &song : scanned_songs) {
+    ASSERT_EQ(1, song.mtime());
+    song.set_mtime(2);
+  }
+
+  const int moved_song_index = scanned_songs.at(0).url() == moved_song.url() ? 0 : 1;
+  const int moved_song_id = scanned_songs.at(moved_song_index).id();
+  const int other_song_id = scanned_songs.at(1 - moved_song_index).id();
+  const QUrl new_url = QUrl::fromLocalFile(u"/tmp/new/song.flac"_s);
+  backend_->SongPathChanged(backend_->GetSongById(moved_song_id), QFileInfo(new_url.toLocalFile()), 1);
+
+  backend_->UpdateMTimesOnly(scanned_songs);
+
+  EXPECT_EQ(new_url, backend_->GetSongById(moved_song_id).url());
+  EXPECT_EQ(1, backend_->GetSongById(moved_song_id).mtime());
+  EXPECT_EQ(2, backend_->GetSongById(other_song_id).mtime());
 
 }
 
@@ -2247,7 +2760,7 @@ TEST_F(CollectionBackendTest, AlbumArtOfAlbumsWithoutAlbumArtist) {
 
   const QUrl cover_url = QUrl::fromLocalFile(u"/tmp/cover.jpg"_s);
   QSignalSpy changed_spy(&*backend_, &CollectionBackend::SongsChanged);
-  backend_->UpdateManualAlbumArt(QString(), u"Album"_s, cover_url);
+  backend_->UpdateManualAlbumArt(QString(), u"Album"_s, -1, cover_url);
   ASSERT_EQ(1, changed_spy.count());
   EXPECT_EQ(2, changed_spy.first().first().value<SongList>().count());
 
@@ -2256,24 +2769,79 @@ TEST_F(CollectionBackendTest, AlbumArtOfAlbumsWithoutAlbumArtist) {
   EXPECT_EQ(cover_url, backend_->GetSongById(2).art_manual());
   EXPECT_TRUE(backend_->GetSongById(3).art_manual().isEmpty());
 
-  backend_->UpdateEmbeddedAlbumArt(QString(), u"Album"_s, true);
+  backend_->UpdateEmbeddedAlbumArt(QString(), u"Album"_s, -1, true);
   EXPECT_TRUE(backend_->GetSongById(1).art_embedded());
   EXPECT_TRUE(backend_->GetSongById(2).art_embedded());
   EXPECT_FALSE(backend_->GetSongById(3).art_embedded());
 
-  backend_->UnsetAlbumArt(QString(), u"Album"_s);
+  backend_->UnsetAlbumArt(QString(), u"Album"_s, -1);
   EXPECT_TRUE(backend_->GetSongById(1).art_unset());
   EXPECT_TRUE(backend_->GetSongById(2).art_unset());
   EXPECT_FALSE(backend_->GetSongById(3).art_unset());
 
-  backend_->ClearAlbumArt(QString(), u"Album"_s, false);
+  backend_->ClearAlbumArt(QString(), u"Album"_s, -1, false);
   EXPECT_FALSE(backend_->GetSongById(1).art_unset());
   EXPECT_FALSE(backend_->GetSongById(2).art_unset());
 
   // An album without an artist is listed without an album artist too.
-  backend_->UpdateManualAlbumArt(QString(), u"No Artist"_s, cover_url);
+  backend_->UpdateManualAlbumArt(QString(), u"No Artist"_s, -1, cover_url);
   EXPECT_EQ(cover_url, backend_->GetSongById(4).art_manual());
   EXPECT_TRUE(backend_->GetSongById(3).art_manual().isEmpty());
+
+}
+
+// The discs of an album are listed separately in the cover manager, and the cover is only updated for the disc, songs without a disc number have their own cover.
+TEST_F(CollectionBackendTest, AlbumArtIsUpdatedForDisc) {
+
+  backend_->AddDirectory(u"/tmp"_s);
+
+  const QList<int> discs = QList<int>() << -1 << 1 << 2 << 10;
+  SongList songs;
+  for (const int disc : discs) {
+    Song song = MakeDummySong(1);
+    song.set_title(QStringLiteral("Title %1").arg(disc));
+    song.set_artist(u"Artist"_s);
+    song.set_album(u"Album"_s);
+    song.set_disc(disc);
+    song.set_url(QUrl::fromLocalFile(QStringLiteral("/tmp/%1.flac").arg(disc)));
+    songs << song;
+  }
+  backend_->AddOrUpdateSongs(songs);
+
+  const CollectionBackend::AlbumList albums = backend_->GetAllAlbums();
+  ASSERT_EQ(discs.count(), albums.count());
+  for (qsizetype i = 0; i < discs.count(); ++i) {
+    EXPECT_EQ(discs.at(i), albums.at(i).disc);
+    EXPECT_EQ(1, albums.at(i).urls.count());
+    const SongList disc_songs = backend_->GetAlbumDiscSongs(u"Artist"_s, u"Album"_s, discs.at(i));
+    ASSERT_EQ(1, disc_songs.count());
+    EXPECT_EQ(discs.at(i), disc_songs.first().disc());
+  }
+  EXPECT_EQ(discs.count(), backend_->GetAlbumSongs(u"Artist"_s, u"Album"_s).count());
+
+  const QUrl cover_url = QUrl::fromLocalFile(u"/tmp/cover.jpg"_s);
+  for (int i = 0; i < discs.count(); ++i) {
+    // The disc number 0 is the same as no disc number.
+    const int disc = std::max(0, discs.at(i));
+    QSignalSpy changed_spy(&*backend_, &CollectionBackend::SongsChanged);
+    backend_->UpdateManualAlbumArt(u"Artist"_s, u"Album"_s, disc, cover_url);
+    backend_->UpdateEmbeddedAlbumArt(u"Artist"_s, u"Album"_s, disc, true);
+    for (int j = 0; j < discs.count(); ++j) {
+      const Song song = backend_->GetSongById(j + 1);
+      EXPECT_EQ(i == j, song.art_manual() == cover_url) << i << " " << j;
+      EXPECT_EQ(i == j, song.art_embedded()) << i << " " << j;
+    }
+    backend_->UnsetAlbumArt(u"Artist"_s, u"Album"_s, disc);
+    for (int j = 0; j < discs.count(); ++j) {
+      EXPECT_EQ(i == j, backend_->GetSongById(j + 1).art_unset()) << i << " " << j;
+    }
+    backend_->ClearAlbumArt(u"Artist"_s, u"Album"_s, disc, false);
+    EXPECT_FALSE(backend_->GetSongById(i + 1).art_unset());
+    ASSERT_EQ(4, changed_spy.count());
+    for (const QList<QVariant> &arguments : std::as_const(changed_spy)) {
+      EXPECT_EQ(1, arguments.first().value<SongList>().count());
+    }
+  }
 
 }
 
@@ -2325,7 +2893,7 @@ TEST_F(CollectionBackendTest, UpdateEmbeddedAlbumArtByUrlsOnlyUpdatesThoseSongs)
   EXPECT_FALSE(backend_->GetSongById(2).art_unset());
 
   // Removing the embedded cover keeps art_unset.
-  backend_->UnsetAlbumArt(QString(), u"Album"_s);
+  backend_->UnsetAlbumArt(QString(), u"Album"_s, -1);
   backend_->UpdateEmbeddedAlbumArtByUrls(QList<QUrl>() << QUrl::fromLocalFile(u"/tmp/1.flac"_s), false);
   EXPECT_FALSE(backend_->GetSongById(1).art_embedded());
   EXPECT_TRUE(backend_->GetSongById(1).art_unset());
@@ -2448,6 +3016,40 @@ TEST_F(CollectionBackendTest, UpdateEmbeddedAlbumArtByUrlsUpdatesEachSongOnce) {
 
 }
 
+// Regression test: the directory and the album were joined without a separator, so an album with a slash in the name was the same as an album in a subdirectory, and both were detected as a compilation when the artists were different.
+TEST_F(CollectionBackendTest, CompilationsNeedUpdatingSeparatesDirectoryAndAlbum) {
+
+  backend_->AddDirectory(u"/tmp"_s);
+
+  const auto make_song = [](const QString &filename, const QString &artist, const QString &album) {
+    Song song = MakeDummySong(1);
+    song.set_title(filename);
+    song.set_artist(artist);
+    song.set_album(album);
+    song.set_url(QUrl::fromLocalFile(filename));
+    return song;
+  };
+
+  SongList songs;
+  songs << make_song(u"/tmp/slash.flac"_s, u"First"_s, u"AC/DC"_s);
+  songs << make_song(u"/tmp/AC/subdirectory.flac"_s, u"Second"_s, u"DC"_s);
+  // Songs of different artists in the same directory with the same album are still a compilation.
+  songs << make_song(u"/tmp/compilation/1.flac"_s, u"First"_s, u"A/B"_s);
+  songs << make_song(u"/tmp/compilation/2.flac"_s, u"Second"_s, u"A/B"_s);
+  backend_->AddOrUpdateSongs(songs);
+  backend_->CompilationsNeedUpdating();
+
+  QStringList compilation_titles;
+  const SongList all_songs = backend_->GetAllSongs();
+  ASSERT_EQ(4, all_songs.count());
+  for (const Song &song : all_songs) {
+    if (song.compilation_detected()) compilation_titles << song.title();
+  }
+  compilation_titles.sort();
+  EXPECT_EQ(QStringList() << u"/tmp/compilation/1.flac"_s << u"/tmp/compilation/2.flac"_s, compilation_titles);
+
+}
+
 TEST_F(CollectionBackendTest, CompilationsNeedUpdatingSharedUrl) {
 
   backend_->AddDirectory(u"/tmp"_s);
@@ -2562,6 +3164,56 @@ TEST_F(CollectionBackendTest, DeleteAllUpdatesTotalCounts) {
   EXPECT_EQ(0, song_count_spy.last().at(0).toInt());
   EXPECT_EQ(0, artist_count_spy.last().at(0).toInt());
   EXPECT_EQ(0, album_count_spy.last().at(0).toInt());
+
+}
+
+// Regression test: a song added without an album has a null album until it's read from the database, where the album is an empty string, so it was not found.
+TEST_F(CollectionBackendTest, SongsAddedWithoutAlbumAreChanged) {
+
+  backend_->AddDirectory(u"/tmp"_s);
+
+  Song song = MakeDummySong(1);
+  song.set_url(QUrl::fromLocalFile(u"/tmp/album/song.flac"_s));
+  song.set_title(u"Title"_s);
+  song.set_artist(u"Artist"_s);
+  song.set_album(QString());
+  Song other_song = song;
+  other_song.set_url(QUrl::fromLocalFile(u"/tmp/album/other.flac"_s));
+  other_song.set_album(u"Album"_s);
+
+  QSignalSpy added_spy(&*backend_, &CollectionBackend::SongsAdded);
+  backend_->AddOrUpdateSongs(SongList() << song << other_song);
+  ASSERT_EQ(1, added_spy.count());
+  const SongList added_songs = *(reinterpret_cast<SongList*>(added_spy[0][0].data()));
+  ASSERT_EQ(2, added_songs.count());
+  const Song added_song = added_songs.first();
+  ASSERT_TRUE(added_song.album().isNull());
+  const int song_id = added_song.id();
+  const int other_song_id = added_songs.last().id();
+
+  for (const bool on : {true, false}) {
+    backend_->ForceCompilation(added_song.album(), QStringList() << added_song.artist(), QStringList() << u"/tmp/album/"_s, on);
+    EXPECT_EQ(on, backend_->GetSongById(song_id).compilation_on());
+    EXPECT_EQ(!on, backend_->GetSongById(song_id).compilation_off());
+  }
+
+  const QUrl cover_url = QUrl::fromLocalFile(u"/tmp/cover.png"_s);
+  backend_->UpdateManualAlbumArt(added_song.effective_albumartist(), added_song.album(), added_song.disc(), cover_url);
+  EXPECT_EQ(cover_url, backend_->GetSongById(song_id).art_manual());
+  backend_->UpdateEmbeddedAlbumArt(added_song.effective_albumartist(), added_song.album(), added_song.disc(), true);
+  EXPECT_TRUE(backend_->GetSongById(song_id).art_embedded());
+  backend_->ClearAlbumArt(added_song.effective_albumartist(), added_song.album(), added_song.disc(), false);
+  EXPECT_TRUE(backend_->GetSongById(song_id).art_manual().isEmpty());
+  EXPECT_FALSE(backend_->GetSongById(song_id).art_embedded());
+  backend_->UnsetAlbumArt(added_song.effective_albumartist(), added_song.album(), added_song.disc());
+  EXPECT_TRUE(backend_->GetSongById(song_id).art_unset());
+
+  // The song with an album is not changed.
+  const Song unchanged_song = backend_->GetSongById(other_song_id);
+  EXPECT_FALSE(unchanged_song.compilation_on());
+  EXPECT_FALSE(unchanged_song.compilation_off());
+  EXPECT_TRUE(unchanged_song.art_manual().isEmpty());
+  EXPECT_FALSE(unchanged_song.art_unset());
 
 }
 
