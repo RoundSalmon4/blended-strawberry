@@ -41,13 +41,13 @@
 const int BoomBaseAnalyzer::kColumnWidth = 4;
 const int BoomBaseAnalyzer::kMaxBandCount = 256;
 const int BoomBaseAnalyzer::kMinBandCount = 32;
+const double BoomBaseAnalyzer::kBarFallSpeed = 1.271;
+const double BoomBaseAnalyzer::kPeakAcceleration = 1.103;
 
 BoomBaseAnalyzer::BoomBaseAnalyzer(QWidget *parent)
     : AnalyzerBase(parent, 9),
       bands_(0),
       scope_(kMinBandCount),
-      K_barHeight_(1.271),
-      F_peakSpeed_(1.103),
       F_(1.0),
       bar_height_(kMaxBandCount, 0),
       peak_height_(kMaxBandCount, 0),
@@ -57,14 +57,6 @@ BoomBaseAnalyzer::BoomBaseAnalyzer(QWidget *parent)
   setMinimumWidth(kMinBandCount * (kColumnWidth + 1) - 1);
   setMaximumWidth(kMaxBandCount * (kColumnWidth + 1) - 1);
 
-}
-
-void BoomBaseAnalyzer::changeK_barHeight(const int new_value) {
-  K_barHeight_ = static_cast<double>(new_value) / 1000;
-}
-
-void BoomBaseAnalyzer::changeF_peakSpeed(const int new_value) {
-  F_peakSpeed_ = static_cast<double>(new_value) / 1000;
 }
 
 void BoomBaseAnalyzer::resizeEvent(QResizeEvent *e) {
@@ -91,6 +83,13 @@ void BoomBaseAnalyzer::resizeEvent(QResizeEvent *e) {
     p.fillRect(0, y, kColumnWidth - 2, 1, QColor(std::max(0, 255 - static_cast<int>(229.0 * F)), std::max(0, 255 - static_cast<int>(229.0 * F)), std::max(0, 255 - static_cast<int>(191.0 * F))));
   }
   p.end();
+
+  // The bars and peaks can be too high when the analyzer gets lower.
+  const double max_height = MaxBarHeight();
+  for (size_t i = 0; i < bar_height_.size(); ++i) {
+    bar_height_[i] = std::min(bar_height_[i], max_height);
+    peak_height_[i] = std::min(peak_height_[i], max_height);
+  }
 
   // The bars are drawn on the new canvas, so the analyzer keeps showing them while paused.
   DrawCanvas();
@@ -128,8 +127,11 @@ void BoomBaseAnalyzer::analyze(QPainter &p, const Scope &scope, const bool new_f
 
 }
 
-// Moves the bars and peaks to the heights of the spectrum, which is interpolated to the bands, the bars fall slowly and the peaks fall faster and faster.
+// Moves the bars and peaks to the heights of the spectrum, which is interpolated to the bands, the bars fall slowly, but not below the spectrum, and the peaks fall faster and faster.
 void BoomBaseAnalyzer::UpdateHeights() {
+
+  const double frame_step = FrameStep();
+  const double peak_acceleration = std::pow(kPeakAcceleration, frame_step);
 
   for (size_t i = 0; i < static_cast<size_t>(bands_); ++i) {
     const double h = BarHeight(scope_[i]);
@@ -144,13 +146,13 @@ void BoomBaseAnalyzer::UpdateHeights() {
       }
     }
     else if (bar_height_[i] > 0.0) {
-      bar_height_[i] = std::max(0.0, bar_height_[i] - K_barHeight_);
+      bar_height_[i] = std::max({ 0.0, h, bar_height_[i] - (kBarFallSpeed * frame_step) });
     }
 
     // The peak falls faster and faster, but not below the bar.
     if (peak_height_[i] > 0.0) {
-      peak_height_[i] -= peak_speed_[i];
-      peak_speed_[i] *= F_peakSpeed_;
+      peak_height_[i] -= peak_speed_[i] * frame_step;
+      peak_speed_[i] *= peak_acceleration;
       peak_height_[i] = std::max(0.0, std::max(bar_height_[i], peak_height_[i]));
     }
   }

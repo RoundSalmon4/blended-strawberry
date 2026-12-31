@@ -17,15 +17,20 @@
  *
  */
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
+#include <limits>
 #include <memory>
 #include <thread>
+#include <utility>
 
 #include "gtest_include.h"
 
 #include <gst/gst.h>
 #include <gst/pbutils/pbutils.h>
 
+#include <QAbstractEventDispatcher>
 #include <QFile>
 #include <QCoreApplication>
 #include <QDebug>
@@ -42,6 +47,7 @@
 #include <QThreadPool>
 #include <QTimer>
 #include <QString>
+#include <QTimeLine>
 #include <QUrl>
 
 #include "includes/shared_ptr.h"
@@ -74,6 +80,22 @@ class GstEngineTest {
     engine.have_new_buffer_ = true;
   }
 
+  // Adds a buffer with one sample value, like when it was received from the current pipeline.
+  static void AddScopeBuffer(GstEngine &engine, const int16_t sample, const GstClockTime running_time, const GstClockTime duration) {
+    AddScopeBuffer(engine, QList<int16_t>(EngineBase::kScopeSize, sample), running_time, duration);
+  }
+  static void AddScopeBuffer(GstEngine &engine, const QList<int16_t> &samples, const GstClockTime running_time, const GstClockTime duration) {
+    const gsize size = static_cast<gsize>(samples.size()) * sizeof(int16_t);
+    GstBuffer *buffer = gst_buffer_new_allocate(nullptr, size, nullptr);
+    gst_buffer_fill(buffer, 0, samples.constData(), size);
+    GST_BUFFER_DURATION(buffer) = duration;
+    engine.AddBufferToScope(buffer, engine.current_pipeline_->id(), u"S16LE"_s, running_time);
+  }
+  static void ClearScopeBuffers(GstEngine &engine) { engine.ClearScopeBuffers(); }
+  static qsizetype ScopeBuffers(const GstEngine &engine) { return engine.scope_buffers_.count(); }
+  // The pipeline is not playing, so this is the running time it's paused at.
+  static void SetRunningTime(GstEngine &engine, const GstClockTime running_time) { gst_element_set_start_time(engine.current_pipeline_->pipeline_, running_time); }
+
   static void SetPlaybin3Enabled(GstEngine &engine, const bool enabled) { engine.playbin3_enabled_ = enabled; }
   // Blocks about-to-finish, playbin, which is used before GStreamer 1.24.11, emits it again after each seek, since the short track is read to the end, and then the position is stored as the last known position and buffering near the end of the track is ignored.
   static void BlockAboutToFinish(GstEngine &engine) {
@@ -87,8 +109,48 @@ class GstEngineTest {
     engine.fadeout_pause_enabled_ = enabled;
   }
 
+  static void SetAutoCrossfadeEnabled(GstEngine &engine, const bool enabled) { engine.autocrossfade_enabled_ = enabled; }
+  static void StartTimers(GstEngine &engine) { engine.StartTimers(); }
+  static void CheckAutoCrossfade(GstEngine &engine, const qint64 remaining_nanosec) { engine.CheckAutoCrossfade(remaining_nanosec); }
+  static int TimerRemainingMsec(const GstEngine &engine) { return QAbstractEventDispatcher::instance()->remainingTime(engine.timer_id_); }
+  static GstEnginePipeline *Pipeline(const GstEngine &engine) { return &*engine.current_pipeline_; }
   static void SetFadeoutDuration(GstEngine &engine, const qint64 nanosec) { engine.fadeout_duration_nanosec_ = nanosec; }
   static qsizetype FadingOutPipelines(const GstEngine &engine) { return engine.fadeout_pipelines_.count(); }
+  static int FadingOutDurationMsec(const GstEngine &engine) { return engine.fadeout_pipelines_.first()->fader_->duration(); }
+  static double FadingOutBalance(const GstEngine &engine) {
+    gfloat panorama = -2.0F;
+    g_object_get(G_OBJECT(engine.fadeout_pipelines_.first()->audiopanorama_), "panorama", &panorama, nullptr);
+    return static_cast<double>(panorama);
+  }
+  static double FadingOutEqualizerPreamp(const GstEngine &engine) {
+    gdouble volume = -1.0;
+    g_object_get(G_OBJECT(engine.fadeout_pipelines_.first()->equalizer_preamp_), "volume", &volume, nullptr);
+    return volume;
+  }
+  static double FadingOutEqualizerGain(const GstEngine &engine, const guint band) {
+    gdouble gain = -100.0;
+    GObject *object = gst_child_proxy_get_child_by_index(GST_CHILD_PROXY(engine.fadeout_pipelines_.first()->equalizer_), band);
+    if (!object) return gain;
+    g_object_get(object, "gain", &gain, nullptr);
+    g_object_unref(object);
+    return gain;
+  }
+  static void SetLoudnessNormalization(GstEngine &engine, const double target_level_lufs) {
+    engine.ebur128_loudness_normalization_ = true;
+    engine.ebur128_target_level_lufs_ = target_level_lufs;
+  }
+  // The volume of the element for the loudness normalization.
+  static double LoudnessNormalizingVolume(const GstEngine &engine) {
+    gdouble volume = -1.0;
+    g_object_get(G_OBJECT(engine.current_pipeline_->volume_ebur128_), "volume", &volume, nullptr);
+    return volume;
+  }
+  // Like with GStreamer before 1.24, where the volume element has no "volume-full-range" property.
+  static void DisableVolumeFullRange(GstEngine &engine) { engine.current_pipeline_->volume_full_range_support_ = false; }
+  static void SetFadeoutPauseEnabled(GstEngine &engine, const bool enabled) { engine.fadeout_pause_enabled_ = enabled; }
+  // The volume in percent and mute of the pipeline which is fading out.
+  static uint FadingOutVolume(const GstEngine &engine) { return engine.fadeout_pipelines_.first()->volume_percent_.load(); }
+  static bool FadingOutMuted(const GstEngine &engine) { return engine.fadeout_pipelines_.first()->muted_.load(); }
   static qsizetype OldPipelines(const GstEngine &engine) { return engine.old_pipelines_.count(); }
   // Finishes the fade outs like when the faders finished.
   static void FinishFadeouts(GstEngine &engine) {
@@ -100,8 +162,35 @@ class GstEngineTest {
   static bool FadingOutToPause(const GstEngine &engine) { return engine.fadeout_pause_pipeline_ != nullptr; }
   // Whether the pipeline is faded in when it's unpaused.
   static bool HasFadedOutToPause(const GstEngine &engine) { return engine.has_faded_out_to_pause_; }
+  // The volume of the fader, and whether it's fading in.
+  static double FaderVolume(const GstEngine &engine) {
+    return engine.current_pipeline_->fader_volume_.load();
+  }
+  static bool FadingIn(const GstEngine &engine) { return engine.current_pipeline_->fader_ && engine.current_pipeline_->fader_->direction() == QTimeLine::Forward; }
+  static int FadingInDurationMsec(const GstEngine &engine) { return engine.current_pipeline_->fader_->duration(); }
+  static void SetFadeoutPauseDuration(GstEngine &engine, const qint64 nanosec) { engine.fadeout_pause_duration_nanosec_ = nanosec; }
+  // Moves the fader to the time, like when it was running until then.
+  static void SetFaderTime(const GstEngine &engine, const int msec) { engine.current_pipeline_->fader_->setCurrentTime(msec); }
+  // The fader of the pipeline which is fading out.
+  static int CurrentPipelineId(const GstEngine &engine) { return engine.current_pipeline_->id(); }
+  // Like when the file of the current track is missing.
+  static void FailCurrentPipeline(GstEngine &engine) {
+    engine.HandlePipelineError(CurrentPipelineId(engine), static_cast<int>(GST_RESOURCE_ERROR), static_cast<int>(GST_RESOURCE_ERROR_NOT_FOUND), u"Not found"_s, QString());
+  }
+  static double FadingOutFaderVolume(const GstEngine &engine) { return engine.fadeout_pipelines_.first()->fader_volume_.load(); }
+  static int FadingOutFaderDuration(const GstEngine &engine) { return engine.fadeout_pipelines_.first()->fader_->duration(); }
+  static void SetFadingOutFaderTime(const GstEngine &engine, const int msec) { engine.fadeout_pipelines_.first()->fader_->setCurrentTime(msec); }
+  static bool FadingOutFaderActive(const GstEngine &engine) { return engine.fadeout_pipelines_.first()->fader_active(); }
+  static void FinishFadingOutFader(const GstEngine &engine) { engine.fadeout_pipelines_.first()->FinishFaderImmediately(QTimeLine::Backward, true); }
   // Finishes the fade out to pause like when the fader finished.
   static void FinishFadeoutPause(GstEngine &engine) { engine.FadeoutPauseFinished(); }
+  static void SetNetworkSettings(GstEngine &engine, const bool strict_ssl_enabled, const QString &proxy_address, const QString &proxy_user, const QString &proxy_pass) {
+    engine.strict_ssl_enabled_ = strict_ssl_enabled;
+    engine.proxy_address_ = proxy_address;
+    engine.proxy_authentication_ = !proxy_user.isEmpty();
+    engine.proxy_user_ = proxy_user;
+    engine.proxy_pass_ = proxy_pass;
+  }
   static GstDiscoverer *Discoverer(const GstEngine &engine) { return engine.discoverer_; }
   // Sets the state like a state changed message does, the test file would finish playing before it could be paused.
   static void SetPipelinePlaying(GstEngine &engine) { engine.current_pipeline_->current_state_ = GST_STATE_PLAYING; }
@@ -113,7 +202,7 @@ class GstEngineTest {
   // Moves the pipeline to the next track like gapless playback does, when the next stream starts.
   static void StartNextTrack(GstEngine &engine, const QUrl &url) {
     GstEnginePipelinePtr pipeline = engine.current_pipeline_;
-    pipeline->PrepareNextUrl(url, url, url.toEncoded(), 0, 0);
+    pipeline->PrepareNextUrl(url, url, url.toEncoded(), 0, 0, 0.0);
     pipeline->next_uri_set_ = true;
     pipeline->StreamStartMessageReceived();
   }
@@ -161,7 +250,7 @@ class GstEngineTest {
       ASSERT_TRUE(WaitForPreroll(engine));
     }
     GstEnginePipelinePtr pipeline = engine.current_pipeline_;
-    pipeline->PrepareNextUrl(url, url, url.toEncoded(), 0, 0);
+    pipeline->PrepareNextUrl(url, url, url.toEncoded(), 0, 0, 0.0);
     pipeline->next_uri_set_ = true;
     ASSERT_TRUE(pipeline->Seek(nanosec, pipeline->track_changes()));
     ASSERT_TRUE(pipeline->next_uri_need_reset_.load());
@@ -191,12 +280,13 @@ class GstEngineTest {
   static int DeviceWarmupDuration(const GstEngine &engine) { return engine.current_pipeline_->device_warmup_duration_ms_; }
   // Queues the pending seek like when a pad is added.
   static void QueuePendingSeek(GstEngine &engine) { engine.current_pipeline_->QueuePendingSeek(); }
+  static bool PlayHeld(const GstEngine &engine) { return engine.current_pipeline_->play_held_.load(); }
   static bool DeviceWarmupPending(const GstEngine &engine) { return engine.current_pipeline_->device_warmup_pending_.load(); }
 
   // Sets the next URL like gapless playback does, before the next stream starts.
   static void SetNextUrl(GstEngine &engine, const QUrl &url) {
     GstEnginePipelinePtr pipeline = engine.current_pipeline_;
-    pipeline->PrepareNextUrl(url, url, url.toEncoded(), 0, 0);
+    pipeline->PrepareNextUrl(url, url, url.toEncoded(), 0, 0, 0.0);
     pipeline->next_uri_set_ = true;
   }
   static GstState SeekResetPreviousState(const GstEngine &engine) { return engine.current_pipeline_->pending_seek_ready_previous_state_.load(); }
@@ -502,6 +592,7 @@ class GstEngineTest {
   // The pipeline is finished and removed when the track played to the end.
   static int QueuedSeeks(const GstEngine &engine) { return engine.current_pipeline_->queued_seeks_.load(); }
   static bool PendingStateFromBuffering(const GstEngine &engine) { return engine.current_pipeline_->pending_state_from_buffering_.load(); }
+  static void PipelineError(GstEngine &engine, const int domain, const int error_code) { engine.HandlePipelineError(engine.current_pipeline_->id(), domain, error_code, u"Error"_s, QString()); }
   static bool HasPipeline(const GstEngine &engine) { return engine.current_pipeline_ != nullptr; }
   static GstEnginePipelinePtr CurrentPipeline(const GstEngine &engine) { return engine.current_pipeline_; }
 
@@ -526,6 +617,12 @@ class GstEngineTest {
   static bool NextUrlNeedsReset(const GstEngine &engine) { return engine.current_pipeline_->next_uri_need_reset_.load(); }
   static GstState TargetState(const GstEngine &engine) { return engine.current_pipeline_->target_state_.load(); }
 
+  // Sets the section of the file which the pipeline plays, like after it moved on to the next section.
+  static void SetSection(GstEngine &engine, const qint64 beginning_offset_nanosec, const qint64 end_offset_nanosec) {
+    engine.current_pipeline_->beginning_offset_nanosec_ = beginning_offset_nanosec;
+    engine.current_pipeline_->end_offset_nanosec_ = end_offset_nanosec;
+  }
+
   static void LockSeekSection(GstEngine &engine) { engine.current_pipeline_->mutex_seek_section_.lock(); }
   static void UnlockSeekSection(GstEngine &engine) { engine.current_pipeline_->mutex_seek_section_.unlock(); }
 
@@ -533,7 +630,7 @@ class GstEngineTest {
   static void ProbeBufferAfterSectionEnd(GstEngine &engine, const QUrl &url, const qint64 section_end_nanosec) {
     GstEnginePipelinePtr pipeline = engine.current_pipeline_;
     pipeline->end_offset_nanosec_ = section_end_nanosec;
-    pipeline->PrepareNextUrl(url, url, url.toEncoded(), section_end_nanosec, 0);
+    pipeline->PrepareNextUrl(url, url, url.toEncoded(), section_end_nanosec, 0, 0.0);
     GstPad *pad = gst_pad_new("src", GST_PAD_SRC);
     GstBuffer *buffer = gst_buffer_new();
     GST_BUFFER_TIMESTAMP(buffer) = static_cast<GstClockTime>(section_end_nanosec);
@@ -575,7 +672,7 @@ class GstEngineFadingTest : public ::testing::Test {
 
   }
 
-  // Stopping the discoverer while it's discovering can deadlock in GStreamer, so wait for it before the engine is deleted.
+  // The discoverer is only stopped while it's discovering in the test for that.
   void TearDown() override {
     WaitFor([this]() { return !discovering_; });
     // The pipeline is set to NULL when it is deleted, which deadlocks in playbin3 while it prerolls.
@@ -679,6 +776,154 @@ TEST_F(GstEngineFadingTest, AboutToFinishOfReplacedPipelineIsIgnored) {
 }
 
 // Fading out needs the pipeline to be built while fading was enabled.
+// Regression test: the stream discoverer ignored the proxy and strict SSL settings, so it connected directly, and failed for servers which can be played.
+TEST_F(GstEngineFadingTest, DiscovererUsesNetworkSettings) {
+
+  GstElement *source = gst_element_factory_make("souphttpsrc", nullptr);
+  if (!source) {
+    GTEST_SKIP() << "souphttpsrc is not available";
+  }
+  gst_object_ref_sink(source);
+  const auto cleanup = qScopeGuard([source]() { gst_object_unref(source); });
+
+  for (const bool strict_ssl_enabled : {false, true}) {
+    GstEngineTest::SetNetworkSettings(*engine_, strict_ssl_enabled, u"127.0.0.1:3128"_s, u"user"_s, u"pass"_s);
+    ASSERT_TRUE(Load());
+    ASSERT_NE(nullptr, GstEngineTest::Discoverer(*engine_));
+
+    g_signal_emit_by_name(GstEngineTest::Discoverer(*engine_), "source-setup", source);
+
+    gboolean strict_ssl = FALSE;
+    gchar *proxy = nullptr;
+    gchar *proxy_user = nullptr;
+    gchar *proxy_pass = nullptr;
+    g_object_get(source, "ssl-strict", &strict_ssl, "proxy", &proxy, "proxy-id", &proxy_user, "proxy-pw", &proxy_pass, nullptr);
+    EXPECT_EQ(strict_ssl_enabled, strict_ssl == TRUE);
+    EXPECT_TRUE(QByteArray(proxy).contains("127.0.0.1:3128")) << QByteArray(proxy).toStdString();
+    EXPECT_STREQ("user", proxy_user);
+    EXPECT_STREQ("pass", proxy_pass);
+    g_free(proxy);
+    g_free(proxy_user);
+    g_free(proxy_pass);
+  }
+
+}
+
+namespace {
+
+struct StreamingThread {
+  static void SourceSetup(GstDiscoverer *discoverer, GstElement *source, gpointer self) {
+    Q_UNUSED(discoverer)
+    GstObject *decodebin = gst_element_get_parent(source);
+    g_signal_connect(G_OBJECT(decodebin), "pad-added", G_CALLBACK(PadAdded), self);
+    gst_object_unref(decodebin);
+  }
+
+  static void PadAdded(GstElement *element, GstPad *pad, gpointer self) {
+    Q_UNUSED(element)
+    Q_UNUSED(pad)
+    StreamingThread *instance = static_cast<StreamingThread*>(self);
+    instance->pad_added.release();
+    instance->engine_deleted.acquire();
+    QThread::msleep(100);
+  }
+
+  QSemaphore pad_added;
+  QSemaphore engine_deleted;
+};
+
+}  // namespace
+
+// Regression test: deleting the engine while a stream was being discovered deadlocked in gst_discoverer_stop(), so Strawberry didn't quit.
+TEST_F(GstEngineFadingTest, EngineIsDeletedWhileDiscovering) {
+
+  ASSERT_TRUE(Load());
+  ASSERT_TRUE(WaitFor([this]() { return !discovering_; }));
+  ASSERT_NE(nullptr, GstEngineTest::Discoverer(*engine_));
+
+  // Keeps the streaming thread of the discoverer in the pad added signal until the engine is being deleted.
+  StreamingThread streaming_thread;
+  g_signal_connect(G_OBJECT(GstEngineTest::Discoverer(*engine_)), "source-setup", G_CALLBACK(StreamingThread::SourceSetup), &streaming_thread);
+
+  ASSERT_TRUE(Load());
+  const bool pad_added = WaitFor([&streaming_thread]() { return streaming_thread.pad_added.available() > 0; });
+  EXPECT_TRUE(pad_added);
+  EXPECT_TRUE(GstEngineTest::WaitForPreroll(*engine_));
+
+  streaming_thread.engine_deleted.release();
+  engine_.reset();
+  discovering_ = false;
+
+}
+
+// Regression test: the stream discoverer always used the default CD device, also when the CD is in another one.
+TEST_F(GstEngineFadingTest, DiscovererUsesCDDevice) {
+
+  GstElement *source = gst_element_factory_make("cdiocddasrc", nullptr);
+  if (!source) {
+    source = gst_element_factory_make("cdparanoiasrc", nullptr);
+  }
+  if (!source) {
+    GTEST_SKIP() << "There is no CD source available";
+  }
+  gst_object_ref_sink(source);
+  const auto cleanup = qScopeGuard([source]() { gst_object_unref(source); });
+
+  url_ = QUrl(u"cdda:///dev/strawberry-test/1"_s);
+  ASSERT_TRUE(Load());
+  ASSERT_NE(nullptr, GstEngineTest::Discoverer(*engine_));
+
+  g_signal_emit_by_name(GstEngineTest::Discoverer(*engine_), "source-setup", source);
+
+  gchar *device = nullptr;
+  g_object_get(source, "device", &device, nullptr);
+  EXPECT_STREQ("/dev/strawberry-test", device);
+  g_free(device);
+
+}
+
+// Regression test: a missing plugin always stopped playback, also when it's set to continue with the next song on errors.
+TEST_F(GstEngineFadingTest, MissingPluginIsAnErrorForTheSong) {
+
+  int invalid_songs = 0;
+  int fatal_errors = 0;
+  QObject::connect(&*engine_, &EngineBase::InvalidSongRequested, &*engine_, [&invalid_songs]() { ++invalid_songs; });
+  QObject::connect(&*engine_, &EngineBase::FatalError, &*engine_, [&fatal_errors]() { ++fatal_errors; });
+
+  ASSERT_TRUE(Load());
+  GstEngineTest::PipelineError(*engine_, static_cast<int>(GST_CORE_ERROR), GST_CORE_ERROR_MISSING_PLUGIN);
+  EXPECT_EQ(1, invalid_songs);
+  EXPECT_EQ(0, fatal_errors);
+
+  ASSERT_TRUE(Load());
+  GstEngineTest::PipelineError(*engine_, static_cast<int>(GST_CORE_ERROR), GST_CORE_ERROR_STATE_CHANGE);
+  EXPECT_EQ(1, invalid_songs);
+  EXPECT_EQ(1, fatal_errors);
+
+}
+
+// Regression test: an infinite loudness, or a gain above the maximum volume, was refused by the volume element, which kept the gain of the previous track after a gapless transition.
+TEST_F(GstEngineFadingTest, LoudnessNormalizationDoesNotKeepGainOfPreviousTrack) {
+
+  GstEngineTest::SetLoudnessNormalization(*engine_, -23.0);
+  ASSERT_TRUE(engine_->Load(url_, url_, EngineBase::TrackChangeType::Manual, false, 0, 0, -3.0));
+  EXPECT_NEAR(0.1, GstEngineTest::LoudnessNormalizingVolume(*engine_), 0.0001);
+
+  // The pipeline already has the URL, like after a gapless transition.
+  for (const double loudness_lufs : {-std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()}) {
+    ASSERT_TRUE(engine_->Load(url_, url_, EngineBase::TrackChangeType::Auto, false, 0, 0, -3.0));
+    ASSERT_TRUE(engine_->Load(url_, url_, EngineBase::TrackChangeType::Auto, false, 0, 0, loudness_lufs));
+    EXPECT_NEAR(1.0, GstEngineTest::LoudnessNormalizingVolume(*engine_), 0.0001);
+  }
+
+  GstEngineTest::DisableVolumeFullRange(*engine_);
+  ASSERT_TRUE(engine_->Load(url_, url_, EngineBase::TrackChangeType::Auto, false, 0, 0, -3.0));
+  EXPECT_NEAR(0.1, GstEngineTest::LoudnessNormalizingVolume(*engine_), 0.0001);
+  ASSERT_TRUE(engine_->Load(url_, url_, EngineBase::TrackChangeType::Auto, false, 0, 0, -63.0));
+  EXPECT_NEAR(10.0, GstEngineTest::LoudnessNormalizingVolume(*engine_), 0.0001);
+
+}
+
 TEST_F(GstEngineFadingTest, StopFadesOutPipelineWithFadingElement) {
 
   GstEngineTest::SetFadingEnabled(*engine_, true);
@@ -713,7 +958,213 @@ TEST_F(GstEngineFadingTest, CrossfadeFadesOutPipelineWithFadingElement) {
 
 }
 
+// Regression test: the fade out was longer than the rest of the track, so the track ended before it was faded out.
+TEST_F(GstEngineFadingTest, FadeoutIsNotLongerThanRestOfTrack) {
+
+  constexpr qint64 kPositionNanosec = 1000 * kNsecPerMsec;
+  constexpr qint64 kSectionEndNanosec = 1200 * kNsecPerMsec;
+  GstEngineTest::SetFadingEnabled(*engine_, true);
+
+  // The end of the section is 0 for a track which is the whole file.
+  for (const qint64 section_end_nanosec : {static_cast<qint64>(0), kSectionEndNanosec}) {
+    for (const int fade_msec : {100, 60000}) {
+      SCOPED_TRACE(section_end_nanosec);
+      SCOPED_TRACE(fade_msec);
+      GstEngineTest::SetFadeoutDuration(*engine_, fade_msec * kNsecPerMsec);
+      ASSERT_TRUE(Load());
+      ASSERT_TRUE(engine_->Play(true, kPositionNanosec));
+      ASSERT_TRUE(WaitForPipeline([this]() { return GstEngineTest::PipelineState(*engine_) == GST_STATE_PAUSED && GstEngineTest::Pipeline(*engine_)->position() == kPositionNanosec; }));
+      GstEngineTest::SetSection(*engine_, 0, section_end_nanosec);
+      const qint64 end_nanosec = section_end_nanosec > 0 ? section_end_nanosec : GstEngineTest::Pipeline(*engine_)->length();
+      ASSERT_GT(end_nanosec, kPositionNanosec);
+      // It's only paused to keep the position, a paused track isn't faded out.
+      GstEngineTest::SetPipelinePlaying(*engine_);
+      GstEngineTest::SetTargetState(*engine_, GST_STATE_PLAYING);
+      engine_->Stop();
+      ASSERT_EQ(1, GstEngineTest::FadingOutPipelines(*engine_));
+      EXPECT_EQ(std::min(static_cast<qint64>(fade_msec), (end_nanosec - kPositionNanosec) / kNsecPerMsec), GstEngineTest::FadingOutDurationMsec(*engine_));
+      GstEngineTest::FinishFadeouts(*engine_);
+    }
+  }
+
+}
+
 // Regression test: when Strawberry was quit during a crossfade, it exited while the previous track was still fading out, since the engine reported that all pipelines were finished when the current pipeline was finished.
+// Regression test: the volume and mute were only set for the current track, the previous track was still heard while it faded out.
+TEST_F(GstEngineFadingTest, VolumeAndMuteAreSetForPipelineFadingOut) {
+
+  GstEngineTest::SetFadingEnabled(*engine_, true);
+  GstEngineTest::SetFadeoutDuration(*engine_, 60 * kNsecPerSec);
+  engine_->SetVolume(80);
+  ASSERT_TRUE(Load());
+  ASSERT_TRUE(Load());
+  ASSERT_EQ(1, GstEngineTest::FadingOutPipelines(*engine_));
+  EXPECT_EQ(80, GstEngineTest::FadingOutVolume(*engine_));
+  EXPECT_FALSE(GstEngineTest::FadingOutMuted(*engine_));
+
+  engine_->SetVolume(30);
+  EXPECT_EQ(30, GstEngineTest::FadingOutVolume(*engine_));
+
+  engine_->SetMute(true);
+  EXPECT_TRUE(GstEngineTest::FadingOutMuted(*engine_));
+
+  engine_->SetMute(false);
+  EXPECT_FALSE(GstEngineTest::FadingOutMuted(*engine_));
+
+}
+
+// Regression test: the equalizer and balance were only set for the current track, the previous track was still heard with the old settings while it faded out.
+TEST_F(GstEngineFadingTest, EqualizerAndBalanceAreSetForPipelineFadingOut) {
+
+  GstEngineTest::SetFadingEnabled(*engine_, true);
+  GstEngineTest::SetFadeoutDuration(*engine_, 60 * kNsecPerSec);
+  engine_->SetStereoBalancerEnabled(true);
+  engine_->SetEqualizerEnabled(true);
+  engine_->SetEqualizerParameters(0, QList<int>(10, 0));
+  ASSERT_TRUE(Load());
+  ASSERT_TRUE(Load());
+  ASSERT_EQ(1, GstEngineTest::FadingOutPipelines(*engine_));
+  EXPECT_DOUBLE_EQ(0.0, GstEngineTest::FadingOutBalance(*engine_));
+  EXPECT_DOUBLE_EQ(1.0, GstEngineTest::FadingOutEqualizerPreamp(*engine_));
+  EXPECT_DOUBLE_EQ(0.0, GstEngineTest::FadingOutEqualizerGain(*engine_, 3));
+
+  engine_->SetStereoBalance(-0.5F);
+  EXPECT_DOUBLE_EQ(-0.5, GstEngineTest::FadingOutBalance(*engine_));
+
+  // -100 is -24 dB, and 100 is +12 dB.
+  engine_->SetEqualizerParameters(-100, QList<int>(10, 100));
+  EXPECT_NEAR(std::pow(10.0, -24.0 / 20.0), GstEngineTest::FadingOutEqualizerPreamp(*engine_), 1e-6);
+  EXPECT_NEAR(12.0, GstEngineTest::FadingOutEqualizerGain(*engine_, 3), 1e-6);
+
+  engine_->SetEqualizerEnabled(false);
+  EXPECT_DOUBLE_EQ(1.0, GstEngineTest::FadingOutEqualizerPreamp(*engine_));
+  EXPECT_DOUBLE_EQ(0.0, GstEngineTest::FadingOutEqualizerGain(*engine_, 3));
+
+  engine_->SetStereoBalancerEnabled(false);
+  EXPECT_DOUBLE_EQ(0.0, GstEngineTest::FadingOutBalance(*engine_));
+
+}
+
+// Regression test: the previous track was still playing while it faded out when playback was paused.
+TEST_F(GstEngineFadingTest, PauseStopsPipelineFadingOut) {
+
+  GstEngineTest::SetFadingEnabled(*engine_, true);
+  GstEngineTest::SetFadeoutDuration(*engine_, 60 * kNsecPerSec);
+
+  for (const bool fadeout_pause : {false, true}) {
+    GstEngineTest::SetFadeoutPauseEnabled(*engine_, fadeout_pause);
+    ASSERT_TRUE(Load());
+    ASSERT_TRUE(Load());
+    ASSERT_EQ(1, GstEngineTest::FadingOutPipelines(*engine_));
+
+    GstEngineTest::SetPipelinePlaying(*engine_);
+    engine_->Pause();
+    if (fadeout_pause) {
+      // Both are fading out.
+      EXPECT_EQ(1, GstEngineTest::FadingOutPipelines(*engine_));
+      GstEngineTest::FinishFadeoutPause(*engine_);
+      GstEngineTest::FinishFadeouts(*engine_);
+    }
+    EXPECT_EQ(0, GstEngineTest::FadingOutPipelines(*engine_));
+    EXPECT_TRUE(GstEngineTest::HasPipeline(*engine_));
+    EXPECT_TRUE(WaitFor([this]() { return GstEngineTest::OldPipelines(*engine_) == 0; }));
+
+    engine_->Stop(true);
+    EXPECT_EQ(0, GstEngineTest::FadingOutPipelines(*engine_));
+  }
+
+}
+
+// Regression test: when pausing with a fade during a crossfade, the previous track was not faded out with the current track, it was cut off at a high volume.
+TEST_F(GstEngineFadingTest, PauseFadesOutPipelineFadingOut) {
+
+  GstEngineTest::SetFadingEnabled(*engine_, true);
+  GstEngineTest::SetFadeoutPauseEnabled(*engine_, true);
+  GstEngineTest::SetFadeoutPauseDuration(*engine_, 100 * kNsecPerMsec);
+
+  // The fade of the previous track is only made shorter.
+  for (const int fadeout_duration_msec : {60000, 40}) {
+    SCOPED_TRACE(fadeout_duration_msec);
+    GstEngineTest::SetFadeoutDuration(*engine_, fadeout_duration_msec * kNsecPerMsec);
+    ASSERT_TRUE(Load());
+    ASSERT_TRUE(Load());
+    ASSERT_EQ(1, GstEngineTest::FadingOutPipelines(*engine_));
+    GstEngineTest::SetFadingOutFaderTime(*engine_, GstEngineTest::FadingOutFaderDuration(*engine_) * 3 / 4);
+
+    GstEngineTest::SetPipelinePlaying(*engine_);
+    engine_->Pause();
+    ASSERT_TRUE(GstEngineTest::FadingOutToPause(*engine_));
+    EXPECT_EQ(std::min(fadeout_duration_msec, 100), GstEngineTest::FadingOutFaderDuration(*engine_));
+    EXPECT_NEAR(0.75, GstEngineTest::FadingOutFaderVolume(*engine_), 0.02);
+
+    // It's not cut off when the current track is paused, it's removed when its own fade finished.
+    GstEngineTest::FinishFadeoutPause(*engine_);
+    EXPECT_EQ(1, GstEngineTest::FadingOutPipelines(*engine_));
+    EXPECT_TRUE(WaitFor([this]() { return GstEngineTest::FadingOutPipelines(*engine_) == 0; }));
+
+    engine_->Stop(true);
+  }
+
+}
+
+// Regression test: a paused track was faded out when stopping or changing track, although it's silent, so the audio device was kept open, and the next track was faded in from silence.
+TEST_F(GstEngineFadingTest, PausedTrackIsNotFadedOut) {
+
+  GstEngineTest::SetFadingEnabled(*engine_, true);
+  GstEngineTest::SetFadeoutDuration(*engine_, 60 * kNsecPerSec);
+
+  for (const bool stop : {false, true}) {
+    for (const bool fading_to_pause : {false, true}) {
+      SCOPED_TRACE(QStringLiteral("stop: %1 fading to pause: %2").arg(stop).arg(fading_to_pause).toStdString());
+      GstEngineTest::SetFadeoutPauseEnabled(*engine_, fading_to_pause);
+      ASSERT_TRUE(Load());
+      GstEngineTest::SetPipelinePlaying(*engine_);
+      engine_->Pause();
+      if (!fading_to_pause) {
+        GstEngineTest::SetPipelineState(*engine_, GST_STATE_PAUSED);
+      }
+      ASSERT_EQ(EngineBase::State::Paused, engine_->state());
+      ASSERT_EQ(fading_to_pause, GstEngineTest::FadingOutToPause(*engine_));
+
+      if (stop) {
+        engine_->Stop();
+      }
+      else {
+        ASSERT_TRUE(Load());
+        EXPECT_EQ(fading_to_pause, GstEngineTest::FadingIn(*engine_));
+      }
+
+      // It's still heard while it's fading out to pause.
+      EXPECT_EQ(fading_to_pause ? 1 : 0, GstEngineTest::FadingOutPipelines(*engine_));
+
+      engine_->Stop(true);
+      GstEngineTest::FinishFadeouts(*engine_);
+      ASSERT_TRUE(WaitFor([this]() { return GstEngineTest::OldPipelines(*engine_) == 0; }));
+    }
+  }
+
+}
+
+// A previous track which already faded out must not be heard again when pausing.
+TEST_F(GstEngineFadingTest, PauseDoesNotFadeOutSilentPipelineAgain) {
+
+  GstEngineTest::SetFadingEnabled(*engine_, true);
+  GstEngineTest::SetFadeoutPauseEnabled(*engine_, true);
+  GstEngineTest::SetFadeoutDuration(*engine_, 60 * kNsecPerSec);
+  ASSERT_TRUE(Load());
+  ASSERT_TRUE(Load());
+  ASSERT_EQ(1, GstEngineTest::FadingOutPipelines(*engine_));
+  GstEngineTest::FinishFadingOutFader(*engine_);
+  ASSERT_FALSE(GstEngineTest::FadingOutFaderActive(*engine_));
+
+  GstEngineTest::SetPipelinePlaying(*engine_);
+  engine_->Pause();
+  ASSERT_TRUE(GstEngineTest::FadingOutToPause(*engine_));
+  EXPECT_FALSE(GstEngineTest::FadingOutFaderActive(*engine_));
+  EXPECT_DOUBLE_EQ(0.0, GstEngineTest::FadingOutFaderVolume(*engine_));
+
+}
+
 TEST_F(GstEngineFadingTest, FinishedIsEmittedAfterCrossfadeFadeOut) {
 
   GstEngineTest::SetFadingEnabled(*engine_, true);
@@ -773,6 +1224,355 @@ TEST_F(GstEngineFadingTest, PauseDoesNotFadeOutPipelineWithoutFadingElement) {
   engine_->Pause();
 
   EXPECT_FALSE(GstEngineTest::FadingOutToPause(*engine_));
+
+}
+
+// Regression test: with automatic crossfading, the player started the next track for a track which is paused near the end, since it was completely read.
+TEST_F(GstEngineFadingTest, AutoCrossfadeIsNotDueWhilePaused) {
+
+  GstEngineTest::SetAutoCrossfadeEnabled(*engine_, true);
+  int auto_crossfade_due = 0;
+  QObject::connect(&*engine_, &EngineBase::AutoCrossfadeDue, &*engine_, [&auto_crossfade_due]() { ++auto_crossfade_due; });
+
+  ASSERT_TRUE(Load());
+  int pipeline_about_to_finish = 0;
+  QObject::connect(GstEngineTest::Pipeline(*engine_), &GstEnginePipeline::AboutToFinish, &*engine_, [&pipeline_about_to_finish]() { ++pipeline_about_to_finish; });
+
+  // The track is short, so it's completely read when the pipeline is paused.
+  ASSERT_TRUE(engine_->Play(true, 1300 * kNsecPerMsec));
+  ASSERT_TRUE(WaitForPipeline([this, &pipeline_about_to_finish]() { return engine_->state() == EngineBase::State::Paused && pipeline_about_to_finish > 0; }));
+  ProcessEventsFor(200);
+  EXPECT_EQ(EngineBase::State::Paused, engine_->state());
+  EXPECT_EQ(0, auto_crossfade_due);
+
+  // It's due when the timer is started, like when playback is resumed, the rest of the track is shorter than the fade.
+  // Playback isn't resumed here, since the fake output isn't synchronized, so the short track would end before the timer.
+  GstEngineTest::StartTimers(*engine_);
+  EXPECT_TRUE(WaitFor([&auto_crossfade_due]() { return auto_crossfade_due > 0; }));
+  EXPECT_EQ(1, auto_crossfade_due);
+
+}
+
+// Regression test: with automatic crossfading, the next track was started seconds before the current track had to fade out, so the end of the track was never heard.
+TEST_F(GstEngineFadingTest, AutoCrossfadeIsDueWhenRestOfTrackIsFade) {
+
+  constexpr qint64 kFadeNanosec = 2 * kNsecPerSec;
+  GstEngineTest::SetAutoCrossfadeEnabled(*engine_, true);
+  GstEngineTest::SetFadeoutDuration(*engine_, kFadeNanosec);
+  int auto_crossfade_due = 0;
+  QObject::connect(&*engine_, &EngineBase::AutoCrossfadeDue, &*engine_, [&auto_crossfade_due]() { ++auto_crossfade_due; });
+  ASSERT_TRUE(Load());
+
+  GstEngineTest::CheckAutoCrossfade(*engine_, kFadeNanosec + 5 * kNsecPerSec);
+  EXPECT_EQ(0, auto_crossfade_due);
+  EXPECT_GT(GstEngineTest::TimerRemainingMsec(*engine_), 500);
+
+  // The timer elapses when it's due.
+  GstEngineTest::CheckAutoCrossfade(*engine_, kFadeNanosec + 200 * kNsecPerMsec);
+  EXPECT_EQ(0, auto_crossfade_due);
+  EXPECT_LE(GstEngineTest::TimerRemainingMsec(*engine_), 200);
+
+  GstEngineTest::CheckAutoCrossfade(*engine_, kFadeNanosec);
+  EXPECT_EQ(1, auto_crossfade_due);
+  GstEngineTest::CheckAutoCrossfade(*engine_, kFadeNanosec - kNsecPerSec);
+  EXPECT_EQ(1, auto_crossfade_due);
+
+  // It's due again after seeking back.
+  GstEngineTest::CheckAutoCrossfade(*engine_, kFadeNanosec + 5 * kNsecPerSec);
+  GstEngineTest::CheckAutoCrossfade(*engine_, kFadeNanosec);
+  EXPECT_EQ(2, auto_crossfade_due);
+
+  // Not without automatic crossfading.
+  GstEngineTest::SetAutoCrossfadeEnabled(*engine_, false);
+  GstEngineTest::CheckAutoCrossfade(*engine_, kFadeNanosec + 5 * kNsecPerSec);
+  GstEngineTest::CheckAutoCrossfade(*engine_, kFadeNanosec);
+  EXPECT_EQ(2, auto_crossfade_due);
+
+}
+
+// Regression test: with automatic crossfading, a track shorter than about twice the fade was faded out before it reached full volume.
+TEST_F(GstEngineFadingTest, CrossfadeIsShorterForShortTrack) {
+
+  constexpr qint64 kFadeNanosec = 2 * kNsecPerSec;
+  GstEngineTest::SetFadingEnabled(*engine_, true);
+  GstEngineTest::SetFadeoutDuration(*engine_, kFadeNanosec);
+  int auto_crossfade_due = 0;
+  QObject::connect(&*engine_, &EngineBase::AutoCrossfadeDue, &*engine_, [&auto_crossfade_due]() { ++auto_crossfade_due; });
+  ASSERT_TRUE(Load());
+
+  // The fade is at most a third of the track, the length is not known when it's 0.
+  const QList<std::pair<qint64, qint64>> tracks{{3 * kNsecPerSec, kNsecPerSec}, {60 * kNsecPerSec, kFadeNanosec}, {0, kFadeNanosec}};
+  for (const auto &[length_nanosec, expected_fade_nanosec] : tracks) {
+    SCOPED_TRACE(length_nanosec);
+    ASSERT_TRUE(engine_->Load(url_, url_, EngineBase::TrackChangeType::Auto, false, 0, length_nanosec, std::nullopt));
+    ASSERT_TRUE(GstEngineTest::FadingIn(*engine_));
+    EXPECT_EQ(expected_fade_nanosec / kNsecPerMsec, GstEngineTest::FadingInDurationMsec(*engine_));
+    auto_crossfade_due = 0;
+    GstEngineTest::CheckAutoCrossfade(*engine_, expected_fade_nanosec + 100 * kNsecPerMsec);
+    EXPECT_EQ(0, auto_crossfade_due);
+    GstEngineTest::CheckAutoCrossfade(*engine_, expected_fade_nanosec);
+    EXPECT_EQ(1, auto_crossfade_due);
+  }
+
+}
+
+// Regression test: when a track failed during a crossfade, like for a missing file, the track after it was not faded in, although the track before it was still fading out.
+TEST_F(GstEngineFadingTest, TrackAfterFailedTrackIsFadedIn) {
+
+  GstEngineTest::SetFadingEnabled(*engine_, true);
+  GstEngineTest::SetFadeoutDuration(*engine_, 60 * kNsecPerSec);
+
+  for (const bool silent : {false, true}) {
+    SCOPED_TRACE(silent);
+    ASSERT_TRUE(Load());
+    ASSERT_TRUE(Load());
+    ASSERT_EQ(1, GstEngineTest::FadingOutPipelines(*engine_));
+    if (silent) {
+      GstEngineTest::FinishFadingOutFader(*engine_);
+    }
+    GstEngineTest::FailCurrentPipeline(*engine_);
+    ASSERT_FALSE(GstEngineTest::HasPipeline(*engine_));
+
+    ASSERT_TRUE(Load());
+    // Not when the track before it already faded out, there is nothing to crossfade with then.
+    EXPECT_EQ(!silent, GstEngineTest::FadingIn(*engine_));
+
+    engine_->Stop(true);
+    GstEngineTest::FinishFadeouts(*engine_);
+    ASSERT_TRUE(WaitFor([this]() { return GstEngineTest::OldPipelines(*engine_) == 0; }));
+  }
+
+}
+
+// Regression test: the analyzer got the audio when it was sent to the audio device, before the buffer of the device was played, so it was ahead of the audio by the length of that buffer.
+TEST_F(GstEngineFadingTest, ScopeIsTheAudioHeardNow) {
+
+  ASSERT_TRUE(Load());
+  ASSERT_TRUE(GstEngineTest::WaitForPreroll(*engine_));
+  QCoreApplication::processEvents();
+  GstEngineTest::ClearScopeBuffers(*engine_);
+
+  constexpr int kChunkLengthMsec = 40;
+  constexpr GstClockTime kDuration = 40 * GST_MSECOND;
+  GstEngineTest::SetRunningTime(*engine_, GST_SECOND);
+  for (int16_t i = 0; i < 5; ++i) {
+    GstEngineTest::AddScopeBuffer(*engine_, static_cast<int16_t>(i + 1), GST_SECOND + (static_cast<GstClockTime>(i) * kDuration), kDuration);
+  }
+
+  EXPECT_EQ(1, engine_->scope(kChunkLengthMsec).front());
+
+  // The second buffer is not heard yet.
+  GstEngineTest::SetRunningTime(*engine_, GST_SECOND + kDuration - 1);
+  EXPECT_EQ(1, engine_->scope(kChunkLengthMsec).front());
+
+  GstEngineTest::SetRunningTime(*engine_, GST_SECOND + kDuration);
+  EXPECT_EQ(2, engine_->scope(kChunkLengthMsec).front());
+
+  // The third buffer was already played.
+  GstEngineTest::SetRunningTime(*engine_, GST_SECOND + (3 * kDuration));
+  EXPECT_EQ(4, engine_->scope(kChunkLengthMsec).front());
+
+  // The running time starts again after a seek, and the fifth buffer is not played.
+  GstEngineTest::AddScopeBuffer(*engine_, 6, 0, kDuration);
+  EXPECT_EQ(1, GstEngineTest::ScopeBuffers(*engine_));
+  GstEngineTest::SetRunningTime(*engine_, 0);
+  EXPECT_EQ(6, engine_->scope(kChunkLengthMsec).front());
+
+}
+
+// The analyzer can start in the middle of a long buffer, like when it's shown while playing.
+TEST_F(GstEngineFadingTest, ScopeStartsInTheMiddleOfBuffer) {
+
+  ASSERT_TRUE(Load());
+  ASSERT_TRUE(GstEngineTest::WaitForPreroll(*engine_));
+  QCoreApplication::processEvents();
+  GstEngineTest::ClearScopeBuffers(*engine_);
+
+  // 400 ms with 100 samples per ms, each sample is the chunk of 40 ms it's in.
+  constexpr int kChunkLengthMsec = 40;
+  QList<int16_t> samples;
+  for (int i = 0; i < 40000; ++i) {
+    samples << static_cast<int16_t>(i / 4000);
+  }
+  GstEngineTest::SetRunningTime(*engine_, GST_SECOND + (210 * GST_MSECOND));
+  GstEngineTest::AddScopeBuffer(*engine_, samples, GST_SECOND, 400 * GST_MSECOND);
+
+  EXPECT_EQ(5, engine_->scope(kChunkLengthMsec).front());
+  EXPECT_EQ(6, engine_->scope(kChunkLengthMsec).front());
+
+}
+
+// Regression test: only the samples of one frame of the analyzer were used, so with a low sample rate, the rest of the scope was silent.
+TEST_F(GstEngineFadingTest, ScopeIsFilledWithLowSampleRate) {
+
+  ASSERT_TRUE(Load());
+  ASSERT_TRUE(GstEngineTest::WaitForPreroll(*engine_));
+  QCoreApplication::processEvents();
+
+  for (const int sample_rate : { 8000, 11025, 22050, 44100 }) {
+    for (const int chunk_length_msec : { 16, 40 }) {
+      SCOPED_TRACE(testing::Message() << "Sample rate " << sample_rate << " chunk length " << chunk_length_msec);
+      GstEngineTest::ClearScopeBuffers(*engine_);
+      GstEngineTest::SetRunningTime(*engine_, GST_SECOND);
+
+      // Two buffers of 200 ms with two channels, each sample is its position, starting with 1.
+      const int buffer_samples = sample_rate / 5 * 2;
+      for (int buffer = 0; buffer < 2; ++buffer) {
+        QList<int16_t> samples;
+        for (int i = 0; i < buffer_samples; ++i) {
+          samples << static_cast<int16_t>((buffer * buffer_samples) + i + 1);
+        }
+        GstEngineTest::AddScopeBuffer(*engine_, samples, GST_SECOND + (static_cast<GstClockTime>(buffer) * 200 * GST_MSECOND), 200 * GST_MSECOND);
+      }
+
+      // Each chunk starts after the length of a chunk, and has all the samples from there, also when it continues in the next buffer.
+      int previous_first_sample = 0;
+      for (int chunk = 0; chunk < 200 / chunk_length_msec; ++chunk) {
+        const EngineBase::Scope scope = engine_->scope(chunk_length_msec);
+        ASSERT_EQ(static_cast<size_t>(EngineBase::kScopeSize), scope.size());
+        const int first_sample = scope.front();
+        if (chunk == 0) {
+          ASSERT_EQ(1, first_sample);
+        }
+        else {
+          ASSERT_NEAR(sample_rate * 2 * chunk_length_msec / 1000, first_sample - previous_first_sample, chunk_length_msec);
+        }
+        previous_first_sample = first_sample;
+        for (size_t i = 0; i < scope.size(); ++i) {
+          ASSERT_EQ(static_cast<int16_t>(first_sample + static_cast<int>(i)), scope[i]) << "Chunk " << chunk << " sample " << i;
+        }
+      }
+    }
+  }
+
+}
+
+// Regression test: the rest of the scope was silent when a buffer was shorter than the scope, like with a high sample rate, where the buffers have fewer samples after the sample rate is reduced.
+TEST_F(GstEngineFadingTest, ScopeContinuesWithNextBuffers) {
+
+  ASSERT_TRUE(Load());
+  ASSERT_TRUE(GstEngineTest::WaitForPreroll(*engine_));
+  QCoreApplication::processEvents();
+  GstEngineTest::ClearScopeBuffers(*engine_);
+
+  constexpr int kChunkLengthMsec = 40;
+  constexpr int kSamples = 400;
+  constexpr GstClockTime kDuration = 4 * GST_MSECOND;
+  GstEngineTest::SetRunningTime(*engine_, GST_SECOND);
+  for (int16_t i = 0; i < 4; ++i) {
+    GstEngineTest::AddScopeBuffer(*engine_, QList<int16_t>(kSamples, static_cast<int16_t>(i + 1)), GST_SECOND + (static_cast<GstClockTime>(i) * kDuration), kDuration);
+  }
+
+  const EngineBase::Scope scope = engine_->scope(kChunkLengthMsec);
+  ASSERT_EQ(static_cast<size_t>(EngineBase::kScopeSize), scope.size());
+  for (size_t i = 0; i < scope.size(); ++i) {
+    ASSERT_EQ(static_cast<int16_t>((i / kSamples) + 1), scope[i]) << "Sample " << i;
+  }
+
+  // The next buffers are still used when they are heard.
+  EXPECT_EQ(3, GstEngineTest::ScopeBuffers(*engine_));
+  GstEngineTest::SetRunningTime(*engine_, GST_SECOND + (3 * kDuration));
+  const EngineBase::Scope last_scope = engine_->scope(kChunkLengthMsec);
+  EXPECT_EQ(4, last_scope.front());
+  // There is no buffer after the last one.
+  EXPECT_EQ(0, last_scope.back());
+
+}
+
+// Regression test: the scope kept the samples of the previous track until the first audio of the next track was heard, so the analyzer showed the end of the previous track.
+TEST_F(GstEngineFadingTest, ScopeIsSilentUntilNextTrackIsHeard) {
+
+  ASSERT_TRUE(Load());
+  ASSERT_TRUE(GstEngineTest::WaitForPreroll(*engine_));
+  QCoreApplication::processEvents();
+  GstEngineTest::ClearScopeBuffers(*engine_);
+
+  // The buffer has more chunks which are not used yet.
+  constexpr int kChunkLengthMsec = 40;
+  constexpr GstClockTime kDuration = 400 * GST_MSECOND;
+  const QList<int16_t> samples(40000, 1);
+  GstEngineTest::SetRunningTime(*engine_, GST_SECOND);
+  GstEngineTest::AddScopeBuffer(*engine_, samples, GST_SECOND, kDuration);
+  EXPECT_EQ(1, engine_->scope(kChunkLengthMsec).front());
+
+  ASSERT_TRUE(Load());
+  ASSERT_TRUE(GstEngineTest::WaitForPreroll(*engine_));
+  QCoreApplication::processEvents();
+  GstEngineTest::ClearScopeBuffers(*engine_);
+
+  // The first buffer of the next track is waiting in the buffer of the audio device.
+  GstEngineTest::SetRunningTime(*engine_, 0);
+  GstEngineTest::AddScopeBuffer(*engine_, QList<int16_t>(40000, 2), 200 * GST_MSECOND, kDuration);
+  for (int i = 0; i < 3; ++i) {
+    const EngineBase::Scope scope = engine_->scope(kChunkLengthMsec);
+    ASSERT_EQ(static_cast<size_t>(EngineBase::kScopeSize), scope.size());
+    EXPECT_EQ(scope.size(), static_cast<size_t>(std::count(scope.cbegin(), scope.cend(), 0)));
+  }
+  EXPECT_EQ(1, GstEngineTest::ScopeBuffers(*engine_));
+
+  GstEngineTest::SetRunningTime(*engine_, 200 * GST_MSECOND);
+  EXPECT_EQ(2, engine_->scope(kChunkLengthMsec).front());
+
+  // The scope is kept between two buffers of the same track.
+  GstEngineTest::SetRunningTime(*engine_, 610 * GST_MSECOND);
+  for (int i = 0; i < 20; ++i) {
+    EXPECT_EQ(2, engine_->scope(kChunkLengthMsec).front());
+  }
+
+}
+
+// The scope is not used while the analyzer is hidden.
+TEST_F(GstEngineFadingTest, ScopeBuffersAreLimitedWithoutAnalyzer) {
+
+  ASSERT_TRUE(Load());
+  ASSERT_TRUE(GstEngineTest::WaitForPreroll(*engine_));
+  QCoreApplication::processEvents();
+  GstEngineTest::ClearScopeBuffers(*engine_);
+
+  // 200 ms is waiting in the buffer of the audio device.
+  constexpr GstClockTime kDuration = 40 * GST_MSECOND;
+  for (int i = 0; i < 500; ++i) {
+    const GstClockTime running_time = static_cast<GstClockTime>(i) * kDuration;
+    GstEngineTest::SetRunningTime(*engine_, running_time > 200 * GST_MSECOND ? running_time - (200 * GST_MSECOND) : 0);
+    GstEngineTest::AddScopeBuffer(*engine_, 1, running_time, kDuration);
+    ASSERT_LE(GstEngineTest::ScopeBuffers(*engine_), 6);
+  }
+
+  // Also when the clock doesn't advance.
+  GstEngineTest::ClearScopeBuffers(*engine_);
+  GstEngineTest::SetRunningTime(*engine_, 0);
+  for (int i = 0; i < 500; ++i) {
+    GstEngineTest::AddScopeBuffer(*engine_, 1, static_cast<GstClockTime>(i) * kDuration, kDuration);
+  }
+  EXPECT_EQ(126, GstEngineTest::ScopeBuffers(*engine_));
+
+}
+
+// The next track is preloaded when the track is completely read, also while paused.
+TEST_F(GstEngineFadingTest, PausedTrackIsAboutToEnd) {
+
+  int track_about_to_end = 0;
+  QObject::connect(&*engine_, &EngineBase::TrackAboutToEnd, &*engine_, [&track_about_to_end]() { ++track_about_to_end; });
+
+  ASSERT_TRUE(Load());
+  ASSERT_TRUE(engine_->Play(true, 1000 * kNsecPerMsec));
+  EXPECT_TRUE(WaitForPipeline([&track_about_to_end]() { return track_about_to_end > 0; }));
+  EXPECT_EQ(EngineBase::State::Paused, engine_->state());
+
+}
+
+// Buffering pauses the pipeline, so pausing while buffering doesn't fade out.
+TEST_F(GstEngineFadingTest, PauseWhileBufferingDoesNotFadeOut) {
+
+  GstEngineTest::SetFadingEnabled(*engine_, true);
+  ASSERT_TRUE(Load());
+  GstEngineTest::SetPipelinePlaying(*engine_);
+  GstEngineTest::SetBuffering(*engine_, true);
+
+  engine_->Pause();
+
+  EXPECT_FALSE(GstEngineTest::FadingOutToPause(*engine_));
+  EXPECT_EQ(GST_STATE_PAUSED, GstEngineTest::TargetState(*engine_));
 
 }
 
@@ -842,6 +1642,100 @@ TEST_F(GstEngineFadingTest, UnpauseAfterFadeOutToPauseFadesIn) {
   engine_->Unpause();
 
   EXPECT_FALSE(GstEngineTest::HasFadedOutToPause(*engine_));
+
+}
+
+// Regression test: the engine still reported playing after a pause until the pipeline was paused, so resuming right after pausing was ignored, or paused it again.
+TEST_F(GstEngineFadingTest, UnpauseBeforePipelineIsPausedResumes) {
+
+  for (const bool fade : {false, true}) {
+    SCOPED_TRACE(fade);
+    GstEngineTest::SetFadingEnabled(*engine_, fade);
+    ASSERT_TRUE(Load());
+    GstEngineTest::SetPipelinePlaying(*engine_);
+    GstEngineTest::SetTargetState(*engine_, GST_STATE_PLAYING);
+    ASSERT_EQ(EngineBase::State::Playing, engine_->state());
+
+    engine_->Pause();
+    if (fade) {
+      GstEngineTest::FinishFadeoutPause(*engine_);
+    }
+
+    // The state changed message for the pause is not handled yet.
+    ASSERT_EQ(GST_STATE_PLAYING, GstEngineTest::PipelineState(*engine_));
+    ASSERT_EQ(GST_STATE_PAUSED, GstEngineTest::TargetState(*engine_));
+    EXPECT_EQ(EngineBase::State::Paused, engine_->state());
+
+    // Pausing again changes nothing, it doesn't fade out again.
+    QList<EngineBase::State> states;
+    const QMetaObject::Connection connection = QObject::connect(&*engine_, &EngineBase::StateChanged, &*engine_, [&states](const EngineBase::State state) { states << state; });
+    engine_->Pause();
+    EXPECT_FALSE(GstEngineTest::FadingOutToPause(*engine_));
+    EXPECT_TRUE(states.isEmpty());
+
+    engine_->Unpause();
+    EXPECT_EQ(EngineBase::State::Playing, engine_->state());
+    EXPECT_EQ(QList<EngineBase::State>() << EngineBase::State::Playing, states);
+    EXPECT_FALSE(GstEngineTest::HasFadedOutToPause(*engine_));
+    QObject::disconnect(connection);
+  }
+
+}
+
+// Regression test: starting a track with the same URL right after a pause was ignored, since the pipeline was not paused yet.
+TEST_F(GstEngineFadingTest, PlayBeforePipelineIsPausedStartsPlayback) {
+
+  ASSERT_TRUE(Load());
+  GstEngineTest::SetPipelinePlaying(*engine_);
+  GstEngineTest::SetTargetState(*engine_, GST_STATE_PLAYING);
+  engine_->Pause();
+  ASSERT_EQ(GST_STATE_PLAYING, GstEngineTest::PipelineState(*engine_));
+
+  ASSERT_TRUE(engine_->Play(false, 0));
+  EXPECT_EQ(EngineBase::State::Playing, engine_->state());
+  EXPECT_TRUE(GstEngineTest::PlayPending(*engine_) || GstEngineTest::TargetState(*engine_) == GST_STATE_PLAYING);
+
+}
+
+// Regression test: resuming while the track faded out to pause was ignored, and the track was paused when it had faded out.
+TEST_F(GstEngineFadingTest, UnpauseDuringFadeOutToPauseFadesInAgain) {
+
+  GstEngineTest::SetFadingEnabled(*engine_, true);
+  GstEngineTest::SetFadeoutPauseDuration(*engine_, 10 * kNsecPerSec);
+  ASSERT_TRUE(Load());
+  GstEngineTest::SetPipelinePlaying(*engine_);
+
+  QList<EngineBase::State> states;
+  QObject::connect(&*engine_, &EngineBase::StateChanged, &*engine_, [&states](const EngineBase::State state) { states << state; });
+
+  // The state is paused right away, so the play and pause buttons and the media keys resume the track.
+  engine_->Pause();
+  ASSERT_TRUE(GstEngineTest::FadingOutToPause(*engine_));
+  EXPECT_EQ(EngineBase::State::Paused, engine_->state());
+
+  // Pausing again changes nothing.
+  engine_->Pause();
+  EXPECT_TRUE(GstEngineTest::FadingOutToPause(*engine_));
+
+  GstEngineTest::SetFaderTime(*engine_, 6000);
+  EXPECT_NEAR(0.6, GstEngineTest::FaderVolume(*engine_), 0.05);
+
+  engine_->Unpause();
+  EXPECT_FALSE(GstEngineTest::FadingOutToPause(*engine_));
+  EXPECT_FALSE(GstEngineTest::HasFadedOutToPause(*engine_));
+  EXPECT_TRUE(GstEngineTest::FadingIn(*engine_));
+  EXPECT_NEAR(0.6, GstEngineTest::FaderVolume(*engine_), 0.05);
+  EXPECT_EQ(EngineBase::State::Playing, engine_->state());
+
+  // It can be paused again while it fades in.
+  engine_->Pause();
+  EXPECT_TRUE(GstEngineTest::FadingOutToPause(*engine_));
+  EXPECT_FALSE(GstEngineTest::FadingIn(*engine_));
+  GstEngineTest::FinishFadeoutPause(*engine_);
+  EXPECT_FALSE(GstEngineTest::FadingOutToPause(*engine_));
+  EXPECT_TRUE(GstEngineTest::HasFadedOutToPause(*engine_));
+
+  EXPECT_EQ(QList<EngineBase::State>() << EngineBase::State::Paused << EngineBase::State::Playing << EngineBase::State::Paused, states);
 
 }
 
@@ -1454,6 +2348,27 @@ TEST_F(GstEngineSeekTest, PipelineAfterPlayingPipelineSkipsDeviceWarmup) {
   GstEngineTest::SetPipelinePlaying(*engine_);
   ASSERT_TRUE(Load());
   EXPECT_EQ(0, GstEngineTest::DeviceWarmupDuration(*engine_));
+
+}
+
+// Regression test: unpausing a track which was paused before it started playing, while the pipeline was reset for a seek, started the warm-up right away, the reset replaced it, and playback never started.
+TEST_F(GstEngineSeekTest, UnpauseHeldPlaybackDuringSeekResetPlays) {
+
+  for (const int device_warmup_ms : {0, 200}) {
+    SCOPED_TRACE(device_warmup_ms);
+    ASSERT_TRUE(Load());
+    GstEngineTest::BlockAboutToFinish(*engine_);
+    GstEngineTest::SetDeviceWarmup(*engine_, device_warmup_ms);
+    ASSERT_TRUE(engine_->Play(false, 0));
+    engine_->Pause();
+    ASSERT_TRUE(WaitForPipeline([this]() { return GstEngineTest::PipelineState(*engine_) == GST_STATE_PAUSED && GstEngineTest::PlayHeld(*engine_); }));
+
+    GstEngineTest::SetNextUrl(*engine_, url_);
+    ASSERT_TRUE(GstEngineTest::PipelineSeek(*engine_, kFirstSeekNanosec, GstEngineTest::TrackChanges(*engine_)));
+    engine_->Unpause();
+    EXPECT_EQ(EngineBase::State::Playing, engine_->state());
+    EXPECT_TRUE(WaitFor([this]() { return PlaybackStarted(); }));
+  }
 
 }
 
@@ -3556,6 +4471,130 @@ TEST_F(GstEngineSeekTest, ResumeAfterSeekResetWaitsForBuffering) {
 
 }
 
+// Regression test: pausing while buffering, like after a seek in a long MP3 file, was ignored, and the engine was reported as paused, so the play/pause button resumed playback instead.
+TEST_F(GstEngineSeekTest, PausedWhileBufferingStaysPausedWhenBufferingFinished) {
+
+  ASSERT_TRUE(Load());
+  GstEngineTest::PlayFromOffset(*engine_, kSecondSeekNanosec, true);
+  ASSERT_TRUE(WaitForPipeline([this]() { return GstEngineTest::PipelineState(*engine_) == GST_STATE_PAUSED && GstEngineTest::LastKnownPosition(*engine_) == kSecondSeekNanosec && !GstEngineTest::Buffering(*engine_); }));
+
+  // Buffering starts while playing.
+  GstEngineTest::SetTargetState(*engine_, GST_STATE_PLAYING);
+  GstEngineTest::BufferingMessage(*engine_, 0);
+  ASSERT_TRUE(GstEngineTest::Buffering(*engine_));
+  EXPECT_EQ(EngineBase::State::Playing, engine_->state());
+
+  engine_->Pause();
+  EXPECT_EQ(EngineBase::State::Paused, engine_->state());
+
+  GstEngineTest::BufferingFinished(*engine_);
+  ASSERT_FALSE(GstEngineTest::Buffering(*engine_));
+  ProcessEventsFor(200);
+  ASSERT_TRUE(GstEngineTest::HasPipeline(*engine_));
+  EXPECT_EQ(EngineBase::State::Paused, engine_->state());
+  EXPECT_EQ(GST_STATE_PAUSED, GstEngineTest::TargetState(*engine_));
+  EXPECT_EQ(GST_STATE_PAUSED, GstEngineTest::PipelineState(*engine_));
+
+  engine_->Unpause();
+  EXPECT_TRUE(WaitFor([this]() { return PlaybackStarted(); }));
+
+}
+
+// Pausing and unpausing while buffering keeps the request to play when buffering finished.
+TEST_F(GstEngineSeekTest, PausedAndUnpausedWhileBufferingPlaysWhenBufferingFinished) {
+
+  ASSERT_TRUE(Load());
+  GstEngineTest::PlayFromOffset(*engine_, kSecondSeekNanosec, true);
+  ASSERT_TRUE(WaitForPipeline([this]() { return GstEngineTest::PipelineState(*engine_) == GST_STATE_PAUSED && GstEngineTest::LastKnownPosition(*engine_) == kSecondSeekNanosec && !GstEngineTest::Buffering(*engine_); }));
+
+  GstEngineTest::SetTargetState(*engine_, GST_STATE_PLAYING);
+  GstEngineTest::BufferingMessage(*engine_, 0);
+  ASSERT_TRUE(GstEngineTest::Buffering(*engine_));
+
+  engine_->Pause();
+  EXPECT_EQ(EngineBase::State::Paused, engine_->state());
+  engine_->Unpause();
+  EXPECT_EQ(EngineBase::State::Playing, engine_->state());
+  // Playback waits for buffering.
+  EXPECT_EQ(GST_STATE_PAUSED, GstEngineTest::TargetState(*engine_));
+
+  GstEngineTest::BufferingFinished(*engine_);
+  EXPECT_TRUE(WaitFor([this]() { return PlaybackStarted(); }));
+
+}
+
+// Regression test: unpausing while buffering, like after a seek in a long MP3 file while paused, was ignored, so playback stayed paused.
+TEST_F(GstEngineSeekTest, UnpausedWhileBufferingPlaysWhenBufferingFinished) {
+
+  ASSERT_TRUE(Load());
+  GstEngineTest::PlayFromOffset(*engine_, kSecondSeekNanosec, true);
+  ASSERT_TRUE(WaitForPipeline([this]() { return GstEngineTest::PipelineState(*engine_) == GST_STATE_PAUSED && GstEngineTest::LastKnownPosition(*engine_) == kSecondSeekNanosec && !GstEngineTest::Buffering(*engine_); }));
+
+  // Buffering starts while paused.
+  GstEngineTest::BufferingMessage(*engine_, 0);
+  ASSERT_TRUE(GstEngineTest::Buffering(*engine_));
+  EXPECT_EQ(EngineBase::State::Paused, engine_->state());
+
+  engine_->Unpause();
+  EXPECT_EQ(EngineBase::State::Playing, engine_->state());
+  // Playback waits for buffering.
+  EXPECT_EQ(GST_STATE_PAUSED, GstEngineTest::TargetState(*engine_));
+
+  GstEngineTest::BufferingFinished(*engine_);
+  EXPECT_TRUE(WaitFor([this]() { return PlaybackStarted(); }));
+
+}
+
+// Regression test: starting the next track with the same URL, like another section of the same file, was ignored while buffering, so playback continued without seeking to the section, and the track was not reported as started.
+TEST_F(GstEngineSeekTest, PlaySectionOfSameUrlWhileBufferingSeeksToSection) {
+
+  ASSERT_TRUE(Load());
+  GstEngineTest::PlayFromOffset(*engine_, kSecondSeekNanosec, true);
+  ASSERT_TRUE(WaitForPipeline([this]() { return GstEngineTest::PipelineState(*engine_) == GST_STATE_PAUSED && GstEngineTest::LastKnownPosition(*engine_) == kSecondSeekNanosec && !GstEngineTest::Buffering(*engine_); }));
+
+  // Buffering starts while playing.
+  GstEngineTest::SetTargetState(*engine_, GST_STATE_PLAYING);
+  GstEngineTest::BufferingMessage(*engine_, 0);
+  ASSERT_TRUE(GstEngineTest::Buffering(*engine_));
+
+  int valid_song_requested = 0;
+  QObject::connect(&*engine_, &EngineBase::ValidSongRequested, &*engine_, [&valid_song_requested]() { ++valid_song_requested; });
+  EngineBase *engine = &*engine_;
+  GstEngineTest::SetSection(*engine_, kFirstSeekNanosec, 0);
+  EXPECT_TRUE(engine->Play(url_, url_, false, EngineBase::TrackChangeType::Auto, false, kFirstSeekNanosec, 0, 0, std::nullopt));
+  EXPECT_EQ(kFirstSeekNanosec, GstEngineTest::LastKnownPosition(*engine_));
+  EXPECT_EQ(1, valid_song_requested);
+  EXPECT_EQ(EngineBase::State::Playing, engine_->state());
+  // Playback waits for buffering.
+  EXPECT_EQ(GST_STATE_PAUSED, GstEngineTest::TargetState(*engine_));
+
+  GstEngineTest::BufferingFinished(*engine_);
+  EXPECT_TRUE(WaitFor([this]() { return PlaybackStarted(); }));
+
+}
+
+// Starting the next track with the same URL from the beginning while buffering doesn't change playback, the pipeline already plays it.
+TEST_F(GstEngineSeekTest, PlaySameUrlWhileBufferingPlaysWhenBufferingFinished) {
+
+  ASSERT_TRUE(Load());
+  GstEngineTest::PlayFromOffset(*engine_, kSecondSeekNanosec, true);
+  ASSERT_TRUE(WaitForPipeline([this]() { return GstEngineTest::PipelineState(*engine_) == GST_STATE_PAUSED && GstEngineTest::LastKnownPosition(*engine_) == kSecondSeekNanosec && !GstEngineTest::Buffering(*engine_); }));
+
+  GstEngineTest::SetTargetState(*engine_, GST_STATE_PLAYING);
+  GstEngineTest::BufferingMessage(*engine_, 0);
+  ASSERT_TRUE(GstEngineTest::Buffering(*engine_));
+
+  EngineBase *engine = &*engine_;
+  EXPECT_TRUE(engine->Play(url_, url_, false, EngineBase::TrackChangeType::Auto, false, 0, 0, 0, std::nullopt));
+  EXPECT_EQ(kSecondSeekNanosec, GstEngineTest::LastKnownPosition(*engine_));
+  EXPECT_EQ(EngineBase::State::Playing, engine_->state());
+  EXPECT_EQ(GST_STATE_PAUSED, GstEngineTest::TargetState(*engine_));
+
+  GstEngineTest::BufferingFinished(*engine_);
+  EXPECT_TRUE(WaitFor([this]() { return PlaybackStarted(); }));
+
+}
+
 // Regression test: the buffer probe moved on to the next section of a multipart file while a seek for the current section was being submitted.
 TEST_F(GstEngineSeekTest, SectionChangeWaitsForSeek) {
 
@@ -3571,6 +4610,29 @@ TEST_F(GstEngineSeekTest, SectionChangeWaitsForSeek) {
   // The next buffer after the seek changes it.
   GstEngineTest::ProbeBufferAfterSectionEnd(*engine_, url_, kFirstSeekNanosec);
   EXPECT_EQ(track_changes + 1, GstEngineTest::TrackChanges(*engine_));
+
+}
+
+// Regression test: when the next track was changed to another section of the same file after the next section was prepared, the prepared section was played instead, since the seek to the other section was ignored.
+TEST_F(GstEngineSeekTest, PlayOtherSectionThanPreparedUsesNewPipeline) {
+
+  struct Section {
+    qint64 beginning_offset_nanosec;
+    qint64 end_offset_nanosec;
+    bool prepared;
+  };
+  const QList<Section> sections = QList<Section>() << Section{kFirstSeekNanosec, 0, true} << Section{kSecondSeekNanosec, 0, false} << Section{0, kFirstSeekNanosec, false} << Section{kFirstSeekNanosec, kFirstSeekNanosec + 100 * kNsecPerMsec, false};
+  for (const Section &section : sections) {
+    SCOPED_TRACE(section.beginning_offset_nanosec);
+    SCOPED_TRACE(section.end_offset_nanosec);
+    ASSERT_TRUE(Load());
+    const int pipeline_id = GstEngineTest::Pipeline(*engine_)->id();
+    GstEngineTest::ProbeBufferAfterSectionEnd(*engine_, url_, kFirstSeekNanosec);
+
+    ASSERT_TRUE(engine_->Load(url_, url_, EngineBase::TrackChangeType::Auto, section.end_offset_nanosec > 0, static_cast<quint64>(section.beginning_offset_nanosec), section.end_offset_nanosec, std::nullopt));
+    EXPECT_EQ(section.prepared, GstEngineTest::Pipeline(*engine_)->id() == pipeline_id);
+    EXPECT_TRUE(GstEngineTest::Pipeline(*engine_)->IsAtSection(url_, section.beginning_offset_nanosec, section.end_offset_nanosec));
+  }
 
 }
 

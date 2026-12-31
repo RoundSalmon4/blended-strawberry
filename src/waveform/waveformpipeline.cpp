@@ -32,6 +32,7 @@
 #include <QObject>
 #include <QCoreApplication>
 #include <QThread>
+#include <QTimer>
 #include <QString>
 #include <QUrl>
 
@@ -41,12 +42,17 @@
 #include "engine/gstpadutils.h"
 #include "engine/gstiopriority.h"
 #include "engine/gstthreadtaskpool.h"
+#include "utilities/urlutils.h"
 #include "utilities/threadutils.h"
 #include "waveform/waveformbuilder.h"
 
-using namespace Qt::Literals::StringLiterals;
 using std::make_unique;
 using std::make_shared;
+
+namespace {
+constexpr int kSeekIntervalMsec = 2000;
+constexpr int kMaxRestarts = 3;
+}  // namespace
 
 WaveformPipeline::WaveformPipeline(const QUrl &url, QObject *parent)
     : QObject(parent),
@@ -56,7 +62,15 @@ WaveformPipeline::WaveformPipeline(const QUrl &url, QObject *parent)
       success_(false),
       running_(false),
       error_received_(false),
-      finished_(false) {}
+      finished_(false),
+      has_audio_(false),
+      restarts_(0),
+      seek_timer_(new QTimer(this)) {
+
+  seek_timer_->setInterval(kSeekIntervalMsec);
+  QObject::connect(seek_timer_, &QTimer::timeout, this, &WaveformPipeline::SeekToStart);
+
+}
 
 // Calls the callback once in the thread of the context object when the pipeline finished, also when it finished already.
 // Connecting to Finished directly misses the signal when the pipeline finished before connecting.
@@ -99,17 +113,6 @@ GstElement *WaveformPipeline::CreateElement(const QByteArray &factory_name) {
   }
 
   return element;
-
-}
-
-QByteArray WaveformPipeline::ToGstUrl(const QUrl &url) {
-
-  if (url.isLocalFile() && !url.host().isEmpty()) {
-    QString str = "file:////"_L1 + url.host() + url.path();
-    return str.toUtf8();
-  }
-
-  return url.toEncoded();
 
 }
 
@@ -174,7 +177,7 @@ void WaveformPipeline::Start() {
   g_object_set(G_OBJECT(appsink), "sync", FALSE, nullptr);
 
   // Set properties.
-  QByteArray gst_url = ToGstUrl(url_);
+  QByteArray gst_url = Utilities::UrlForGStreamer(url_);
   g_object_set(decodebin, "uri", gst_url.constData(), nullptr);
 
   // Connect signals.
@@ -188,6 +191,32 @@ void WaveformPipeline::Start() {
   // Start playing.
   running_ = true;
   gst_element_set_state(pipeline_, GST_STATE_PLAYING);
+  seek_timer_->start();
+
+}
+
+// Loading an AIFF file sometimes stops when the parser starts before decodebin has linked it, usually decodebin hides that error, so the pipeline never finishes.
+// When there is no audio after a while, a seek to the start starts the parser again, it's not accepted before the audio is linked, so it's tried until it is.
+void WaveformPipeline::SeekToStart() {
+
+  if (!pipeline_ || !running_ || has_audio_ || gst_element_seek_simple(pipeline_, GST_FORMAT_TIME, GST_SEEK_FLAG_FLUSH, 0)) {
+    seek_timer_->stop();
+  }
+
+}
+
+// Starts the pipeline again when the error was not hidden, or when the file ended without any audio, a seek doesn't always help then.
+void WaveformPipeline::Restart() {
+
+  if (!pipeline_) return;
+
+  qLog(Debug) << "No audio was decoded, starting again for" << url_;
+
+  gst_element_set_state(pipeline_, GST_STATE_NULL);
+  error_received_ = false;
+  running_ = true;
+  gst_element_set_state(pipeline_, GST_STATE_PLAYING);
+  seek_timer_->start();
 
 }
 
@@ -252,6 +281,7 @@ GstFlowReturn WaveformPipeline::NewBufferCallback(GstAppSink *app_sink, gpointer
     if (buffer && instance->builder_) {
       GstMapInfo map;
       if (gst_buffer_map(buffer, &map, GST_MAP_READ)) {
+        instance->has_audio_ = true;
         instance->builder_->AddSamples(reinterpret_cast<const qint16*>(map.data), static_cast<qsizetype>(map.size / sizeof(qint16)));
         gst_buffer_unmap(buffer, &map);
       }
@@ -281,6 +311,14 @@ GstBusSyncReply WaveformPipeline::BusCallbackSync(GstBus *bus, GstMessage *messa
   }
 
   if (!instance->running_) return GST_BUS_PASS;
+
+  if (!instance->has_audio_ && instance->restarts_ < kMaxRestarts && (GST_MESSAGE_TYPE(message) == GST_MESSAGE_EOS || GstMessageIsNotLinkedError(message))) {
+    if (instance->running_.exchange(false)) {
+      ++instance->restarts_;
+      QMetaObject::invokeMethod(instance, "Restart", Qt::QueuedConnection);
+    }
+    return GST_BUS_PASS;
+  }
 
   switch (GST_MESSAGE_TYPE(message)) {
     case GST_MESSAGE_EOS:
@@ -349,6 +387,7 @@ void WaveformPipeline::Shutdown() {
 void WaveformPipeline::Cleanup() {
 
   running_ = false;
+  seek_timer_->stop();
 
   if (pipeline_) {
     GstBus *bus = gst_pipeline_get_bus(GST_PIPELINE(pipeline_));

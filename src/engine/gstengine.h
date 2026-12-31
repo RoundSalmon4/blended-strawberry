@@ -36,6 +36,7 @@
 #include <QByteArray>
 #include <QList>
 #include <QMap>
+#include <QMutex>
 #include <QString>
 #include <QUrl>
 
@@ -61,11 +62,12 @@ class GstEngine : public EngineBase, public GstBufferConsumer {
   static const char *kAutoSink;
   static const char *kALSASink;
   static const char *kASIOSink;
+  static const char *kOSXAudioSink;
 
   bool Init() override;
   State state() const override;
   State actual_state() const override;
-  void StartPreloading(const QUrl &media_url, const QUrl &stream_url, const bool force_stop_at_end, const qint64 beginning_offset_nanosec, const qint64 end_offset_nanosec) override;
+  void StartPreloading(const QUrl &media_url, const QUrl &stream_url, const bool force_stop_at_end, const qint64 beginning_offset_nanosec, const qint64 end_offset_nanosec, const std::optional<double> ebur128_integrated_loudness_lufs) override;
   bool Load(const QUrl &media_url, const QUrl &stream_url, const EngineBase::TrackChangeFlags change, const bool force_stop_at_end, const quint64 beginning_offset_nanosec, const qint64 end_offset_nanosec, const std::optional<double> ebur128_integrated_loudness_lufs) override;
   bool Play(const bool pause, const quint64 offset_nanosec) override;
   void Stop(const bool stop_after = false) override;
@@ -90,7 +92,7 @@ class GstEngine : public EngineBase, public GstBufferConsumer {
   bool ExclusiveModeSupport(const QString &output) const override;
   bool FadingSupport(const QString &output) const override;
 
-  void ConsumeBuffer(GstBuffer *buffer, const int pipeline_id, const QString &format) override;
+  void ConsumeBuffer(GstBuffer *buffer, const int pipeline_id, const QString &format, const quint64 running_time) override;
 
  public Q_SLOTS:
   void ReloadSettings() override;
@@ -114,7 +116,7 @@ class GstEngine : public EngineBase, public GstBufferConsumer {
   void PipelineAboutToFinish(const int pipeline_id);
   void HandlePipelineError(const int pipeline_id, const int domain, const int error_code, const QString &message, const QString &debugstr);
   void NewMetaData(const int pipeline_id, const EngineMetadata &engine_metadata);
-  void AddBufferToScope(GstBuffer *buf, const int pipeline_id, const QString &format);
+  void AddBufferToScope(GstBuffer *buf, const int pipeline_id, const QString &format, const quint64 running_time);
   void FadeoutFinished(const int pipeline_id);
   void FadeoutPauseFinished();
   void SeekNow();
@@ -127,23 +129,43 @@ class GstEngine : public EngineBase, public GstBufferConsumer {
   void PipelineFinished(const int pipeline_id);
 
  private:
+  struct ScopeBuffer {
+    GstBuffer *buffer;
+    int pipeline_id;
+    QString format;
+    GstClockTime running_time;
+  };
+
+  static constexpr qint64 kTimerIntervalNanosec = 1'000'000'000LL;
+
   GstUrl FixupUrl(const QUrl &url);
 
   void StartFadeout(GstEnginePipelinePtr pipeline);
+  void FinishFadeouts();
+  bool IsPausedWithoutFading() const;
+  bool IsFadingOut() const;
   void StartFadeoutPause();
   void StopFadeoutPause();
 
-  void StartTimers();
+  void StartTimers(const qint64 interval_nanosec = kTimerIntervalNanosec);
   void StopTimers();
+  qint64 CrossfadeDurationNanosec() const;
+  void CheckAutoCrossfade(const qint64 remaining_nanosec);
 
   GstEnginePipelinePtr CreatePipeline();
   GstEnginePipelinePtr CreatePipeline(const QUrl &media_url, const QUrl &stream_url, const QByteArray &gst_url, const qint64 beginning_offset_nanosec, const qint64 end_offset_nanosec, const double ebur128_loudness_normalizing_gain_db);
 
   void FinishPipeline(GstEnginePipelinePtr pipeline);
 
+  static bool IsScopeBufferDue(const ScopeBuffer &scope_buffer, const GstClockTime running_time);
+  void RemovePlayedScopeBuffers(const GstClockTime running_time);
+  void ClearScopeBuffers();
   void UpdateScope(int chunk_length);
 
+  void DiscoverStream(const QUrl &media_url, const GstUrl &gst_url);
+  static void DiscovererSourceSetup(GstDiscoverer *discoverer, GstElement *source, gpointer self);
   static void StreamDiscovered(GstDiscoverer *discoverer, GstDiscovererInfo *info, GError *error, gpointer self);
+  void StopDiscoverer();
   void StreamDiscoveredMetadata(const QByteArray &discovered_url, EngineMetadata engine_metadata);
   static void StreamDiscoveryFinished(GstDiscoverer *discoverer, gpointer self);
   static QString GSTdiscovererErrorMessage(GstDiscovererResult result);
@@ -168,6 +190,7 @@ class GstEngine : public EngineBase, public GstBufferConsumer {
 
   QList<GstBufferConsumer*> buffer_consumers_;
 
+  QList<ScopeBuffer> scope_buffers_;
   GstBuffer *latest_buffer_;
 
   bool stereo_balancer_enabled_;
@@ -190,10 +213,21 @@ class GstEngine : public EngineBase, public GstBufferConsumer {
   int scope_chunk_;
   bool have_new_buffer_;
   int scope_chunks_;
+  int scope_pipeline_id_;
   QString buffer_format_;
 
   int discovery_finished_cb_id_;
   int discovery_discovered_cb_id_;
+  int discovery_source_setup_cb_id_;
+
+  QMutex mutex_discovery_source_;
+  GstElement *discovery_decodebin_;
+  QString discovery_source_device_;
+  bool discovery_strict_ssl_enabled_;
+  QString discovery_proxy_address_;
+  bool discovery_proxy_authentication_;
+  QString discovery_proxy_user_;
+  QString discovery_proxy_pass_;
 
   State delayed_state_;
   bool delayed_state_pause_;

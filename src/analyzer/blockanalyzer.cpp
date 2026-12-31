@@ -136,6 +136,16 @@ void BlockAnalyzer::framerateChanged() {
   determineStep();
 }
 
+// The bars fall to the last spectrum while paused, and a fade bar can start to fade until the bars have fallen.
+int BlockAnalyzer::IdleFrames(const EngineBase::State state) const {
+
+  if (state != EngineBase::State::Paused) return -1;
+  if (rows_ <= 0) return 1;
+
+  return static_cast<int>(std::ceil(rows_ / step_) + std::ceil(kFadeSize / FrameStep())) + 2;
+
+}
+
 void BlockAnalyzer::transform(Scope &s) {
 
   for (uint x = 0; x < s.size(); ++x) s[x] *= 2;
@@ -172,6 +182,8 @@ void BlockAnalyzer::analyze(QPainter &p, const Scope &s, const bool new_frame) {
 
   interpolate(s, scope_);
 
+  const double fade_step = FrameStep();
+
   // Paint the background
   canvas_painter.drawPixmap(0, 0, background_);
 
@@ -181,8 +193,9 @@ void BlockAnalyzer::analyze(QPainter &p, const Scope &s, const bool new_frame) {
     for (y = 0; y < rows_ && scope_[static_cast<quint64>(x)] < yscale_.at(y); ++y);
 
     // This is opposite to what you'd think, higher than y means the bar is lower than y (physically)
+    // The bar falls slowly, but not below the spectrum.
     if (static_cast<double>(y) > store_.at(x)) {
-      store_[x] += step_;
+      store_[x] = std::min(store_.at(x) + step_, static_cast<double>(y));
       y = static_cast<int>(store_.value(x));
     }
     else {
@@ -197,13 +210,13 @@ void BlockAnalyzer::analyze(QPainter &p, const Scope &s, const bool new_frame) {
     }
 
     if (fade_intensity_.at(x) > 0) {
-      --fade_intensity_[x];
-      const int offset = fade_intensity_.value(x);
+      fade_intensity_[x] = std::max(0.0, fade_intensity_.at(x) - fade_step);
+      const int offset = static_cast<int>(fade_intensity_.at(x));
       const int y2 = y_ + (fade_pos_.value(x) * (kHeight + 1));
       canvas_painter.drawPixmap(QPointF(static_cast<qreal>(x) * (kWidth + 1), y2), fade_bars_[offset], PixmapRect(fade_bars_[offset], 0, 0, kWidth, height() - y2));
     }
 
-    if (fade_intensity_.at(x) == 0) fade_pos_[x] = rows_;
+    if (fade_intensity_.at(x) <= 0) fade_pos_[x] = rows_;
 
     // REMEMBER: y is a number from 0 to rows_, 0 means all blocks are glowing, rows_ means none are
     canvas_painter.drawPixmap(QPointF(static_cast<qreal>(x) * (kWidth + 1), static_cast<qreal>(y) * (kHeight + 1) + y_), *bar(), PixmapRect(*bar(), 0, static_cast<qreal>(y) * (kHeight + 1), -1, -1));
