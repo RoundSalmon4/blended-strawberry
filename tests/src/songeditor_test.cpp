@@ -37,6 +37,9 @@
 #include <QStandardPaths>
 #include <QFile>
 #include <QFileInfo>
+#include <QIODevice>
+#include <QList>
+#include <QByteArray>
 #include <QUrl>
 #include <QString>
 #include <QSignalSpy>
@@ -141,6 +144,10 @@ class SongEditorTest : public ::testing::Test {
   static void DropImageOnCover(TagEditor *editor, const QImage &image) {
     QMimeData mime_data;
     mime_data.setImageData(image);
+    DropOnCover(editor, mime_data);
+  }
+
+  static void DropOnCover(TagEditor *editor, const QMimeData &mime_data) {
     QWidget *tags_art = editor->findChild<QWidget*>(u"tags_art"_s);
     ASSERT_NE(nullptr, tags_art);
     // The drop goes to the widget which accepted entering the drag.
@@ -377,6 +384,73 @@ TEST_F(SongEditorTest, TagEditorEmbedsDroppedCover) {
   EXPECT_EQ(dropped_cover.size(), saved_cover.size());
 
   QThreadPool::globalInstance()->waitForDone();
+
+}
+
+// Regression test: a dragged image file was accepted, but nothing happened when it was dropped, since only a dropped image was handled.
+TEST_F(SongEditorTest, TagEditorEmbedsDroppedCoverFile) {
+
+  QTemporaryDir temp_dir;
+  ASSERT_TRUE(temp_dir.isValid());
+  Song song = CreateSong(temp_dir);
+  ASSERT_TRUE(song.IsEditable());
+
+  QImage original_cover(11, 13, QImage::Format_RGB32);
+  original_cover.fill(Qt::blue);
+  const QByteArray original_cover_data = ImageUtils::SaveImageToJpegData(original_cover);
+  ASSERT_TRUE(tagger_client_->SaveCoverBlocking(song.url().toLocalFile(), SaveTagCoverData(QString(), original_cover_data, u"image/jpeg"_s)).success());
+  ASSERT_TRUE(tagger_client_->ReadFileBlocking(song.url().toLocalFile(), song).success());
+  ASSERT_TRUE(song.art_embedded());
+
+  QImage dropped_cover(37, 23, QImage::Format_RGB32);
+  dropped_cover.fill(Qt::red);
+  const QByteArray dropped_cover_data = ImageUtils::SaveImageToJpegData(dropped_cover);
+
+  struct DroppedFile {
+    QString name;
+    QByteArray data;
+    QByteArray saved_data;
+    int errors;
+  };
+  // A file which isn't an image is not used, the embedded cover is kept.
+  const QList<DroppedFile> dropped_files = QList<DroppedFile>() << DroppedFile{u"invalid.jpg"_s, QByteArray("not an image"), original_cover_data, 1}
+                                                                << DroppedFile{u"dropped.jpg"_s, dropped_cover_data, dropped_cover_data, 0};
+  for (const DroppedFile &dropped_file : dropped_files) {
+    SCOPED_TRACE(dropped_file.name.toStdString());
+
+    const QString cover_filename = temp_dir.filePath(dropped_file.name);
+    QFile cover_file(cover_filename);
+    ASSERT_TRUE(cover_file.open(QIODevice::WriteOnly));
+    ASSERT_EQ(dropped_file.data.size(), cover_file.write(dropped_file.data));
+    cover_file.close();
+
+    SharedPtr<AlbumCoverLoader> albumcover_loader = make_shared<AlbumCoverLoader>(tagger_client_);
+    TagEditor editor(make_shared<NetworkAccessManager>(), tagger_client_, collection_backend_, albumcover_loader, make_shared<CurrentAlbumCoverLoader>(albumcover_loader), make_shared<CoverProviders>(), lyrics_providers_, make_shared<StreamingServices>());
+    ASSERT_TRUE(editor.SetSongs(SongList() << song));
+    ASSERT_TRUE(WaitFor([&editor]() { return editor.songs().count() == 1; }));
+
+    QCheckBox *checkbox_embedded_cover = editor.findChild<QCheckBox*>(u"checkbox_embedded_cover"_s);
+    ASSERT_NE(nullptr, checkbox_embedded_cover);
+    checkbox_embedded_cover->setChecked(true);
+
+    QSignalSpy spy_accepted(&editor, &QDialog::accepted);
+    QSignalSpy spy_error(&editor, &SongEditor::Error);
+
+    QMimeData mime_data;
+    mime_data.setUrls(QList<QUrl>() << QUrl::fromLocalFile(cover_filename));
+    ASSERT_NO_FATAL_FAILURE(DropOnCover(&editor, mime_data));
+    EXPECT_EQ(dropped_file.errors, spy_error.count());
+
+    editor.accept();
+    ASSERT_TRUE(WaitFor([&spy_accepted]() { return spy_accepted.count() > 0; }));
+    EXPECT_EQ(dropped_file.errors, spy_error.count());
+
+    QByteArray saved_cover_data;
+    ASSERT_TRUE(tagger_client_->LoadCoverDataBlocking(song.url().toLocalFile(), saved_cover_data).success());
+    EXPECT_EQ(dropped_file.saved_data, saved_cover_data);
+
+    QThreadPool::globalInstance()->waitForDone();
+  }
 
 }
 
@@ -1326,6 +1400,69 @@ TEST_F(SongEditorTest, TagEditorDeletesEmbeddedCoverOfOtherSongsOfAlbum) {
 
 }
 
+// Regression test: a cover in the cache which was replaced by an embedded cover was not deleted with the embedded cover, so the replaced cover was used again.
+// The cover in the cache is kept when it's still used by another song of the album, which is not in the editor.
+TEST_F(SongEditorTest, TagEditorDeletesReplacedCoverInCache) {
+
+  QTemporaryDir temp_dir;
+  ASSERT_TRUE(temp_dir.isValid());
+  collection_backend_->AddDirectory(temp_dir.path());
+  const QString image_cache_dir = Song::ImageCacheDir(Song::Source::Collection);
+  ASSERT_TRUE(QDir().mkpath(image_cache_dir));
+  QImage image(8, 8, QImage::Format_RGB32);
+  image.fill(Qt::red);
+
+  for (const bool used_by_other_song : {false, true}) {
+    SCOPED_TRACE(used_by_other_song);
+    const QString album = u"Replaced Cover %1"_s.arg(static_cast<int>(used_by_other_song));
+    const QString cover_filename = image_cache_dir + u'/' + QString::fromLatin1(CoverUtils::Sha1CoverHash(u"Replaced Artist"_s, album, -1).toHex()) + u".jpg"_s;
+    ASSERT_TRUE(image.save(cover_filename, "JPG"));
+    const QScopeGuard remove_cover([&cover_filename]() { QFile::remove(cover_filename); });
+
+    SongList songs;
+    for (int i = 0; i < 2; ++i) {
+      Song song = CreateSong(temp_dir, u"%1-%2.mp3"_s.arg(static_cast<int>(used_by_other_song)).arg(i));
+      const bool embedded = i == 0 || !used_by_other_song;
+      // The editor reads the tags from the file again.
+      song.set_artist(u"Replaced Artist"_s);
+      song.set_albumartist(QString());
+      song.set_album(album);
+      song.set_disc(-1);
+      ASSERT_TRUE(tagger_client_->WriteFileBlocking(song.url().toLocalFile(), song, TaggerClient::SaveOption::Tags).success());
+      if (embedded) {
+        ASSERT_TRUE(tagger_client_->SaveCoverBlocking(song.url().toLocalFile(), SaveTagCoverData(QString(), ImageUtils::SaveImageToJpegData(image), u"image/jpeg"_s)).success());
+      }
+      song.set_source(Song::Source::Collection);
+      song.set_directory_id(1);
+      song.set_art_embedded(embedded);
+      songs << song;
+    }
+    collection_backend_->AddOrUpdateSongs(songs);
+    const Song song = collection_backend_->GetSongsByUrl(songs.at(0).url()).value(0);
+    ASSERT_TRUE(song.is_valid());
+    ASSERT_TRUE(song.art_manual().isEmpty());
+
+    SharedPtr<AlbumCoverLoader> albumcover_loader = make_shared<AlbumCoverLoader>(tagger_client_);
+    TagEditor editor(make_shared<NetworkAccessManager>(), tagger_client_, collection_backend_, albumcover_loader, make_shared<CurrentAlbumCoverLoader>(albumcover_loader), make_shared<CoverProviders>(), lyrics_providers_, make_shared<StreamingServices>());
+    ASSERT_TRUE(editor.SetSongs(SongList() << song));
+    ASSERT_TRUE(WaitFor([&editor]() { return editor.songs().count() == 1; }));
+    AlbumCoverChoiceController *album_cover_choice_controller = editor.findChild<AlbumCoverChoiceController*>();
+    ASSERT_NE(nullptr, album_cover_choice_controller);
+    ASSERT_TRUE(album_cover_choice_controller->delete_cover_action()->isEnabled());
+    album_cover_choice_controller->delete_cover_action()->trigger();
+
+    QSignalSpy spy_accepted(&editor, &QDialog::accepted);
+    editor.accept();
+    ASSERT_TRUE(WaitFor([&spy_accepted]() { return spy_accepted.count() > 0; }));
+
+    EXPECT_FALSE(editor.songs().value(0).art_embedded());
+    EXPECT_EQ(used_by_other_song, QFile::exists(cover_filename));
+
+    QThreadPool::globalInstance()->waitForDone();
+  }
+
+}
+
 // A new cover is only set for the disc of the selected song, discs with different covers get their own cover files, in the album directory with a filename from the pattern the same cover is only saved once.
 TEST_F(SongEditorTest, TagEditorSavesCoverForDiscs) {
 
@@ -1654,6 +1791,64 @@ TEST_F(SongEditorTest, TagEditorEmbedsCoverFileDeletedForAnotherAlbum) {
 
     QThreadPool::globalInstance()->waitForDone();
   }
+
+}
+
+// Regression test: a new cover for a song of a compilation was only set for the other songs of the compilation with the same artist, and also for another album by that artist with the same name.
+TEST_F(SongEditorTest, TagEditorSetsCoverForCompilation) {
+
+  QTemporaryDir temp_dir;
+  ASSERT_TRUE(temp_dir.isValid());
+  // Two songs of a compilation, and an album by the artist of the first song.
+  const QStringList artists = QStringList() << u"First"_s << u"Second"_s << u"First"_s;
+  SongList songs;
+  for (int i = 0; i < artists.count(); ++i) {
+    Song song = CreateSong(temp_dir, u"%1.mp3"_s.arg(i));
+    ASSERT_TRUE(song.IsEditable());
+    song.set_source(Song::Source::Collection);
+    song.set_artist(artists.at(i));
+    song.set_albumartist(QString());
+    song.set_album(u"Hits"_s);
+    song.set_compilation(i < 2);
+    song.set_id(i + 1);
+    song.set_directory_id(1);
+    songs << song;
+    // The tags are read from the file again.
+    ASSERT_TRUE(tagger_client_->WriteFileBlocking(song.url().toLocalFile(), song, TaggerClient::SaveOption::Tags, SaveTagCoverData()).success());
+  }
+
+  SharedPtr<AlbumCoverLoader> albumcover_loader = make_shared<AlbumCoverLoader>(tagger_client_);
+  TagEditor editor(make_shared<NetworkAccessManager>(), tagger_client_, collection_backend_, albumcover_loader, make_shared<CurrentAlbumCoverLoader>(albumcover_loader), make_shared<CoverProviders>(), lyrics_providers_, make_shared<StreamingServices>());
+  ASSERT_TRUE(editor.SetSongs(songs));
+  ASSERT_TRUE(WaitFor([&editor, &songs]() { return editor.songs().count() == songs.count(); }));
+  QListWidget *song_list = nullptr;
+  const QList<QListWidget*> song_lists = editor.findChildren<QListWidget*>(u"song_list"_s);
+  for (QListWidget *list : song_lists) {
+    if (list->window() == &editor) song_list = list;
+  }
+  ASSERT_NE(nullptr, song_list);
+  QCheckBox *checkbox_embedded_cover = editor.findChild<QCheckBox*>(u"checkbox_embedded_cover"_s);
+  ASSERT_NE(nullptr, checkbox_embedded_cover);
+  ASSERT_TRUE(editor.songs().value(0).is_compilation());
+  ASSERT_FALSE(editor.songs().value(2).is_compilation());
+
+  song_list->clearSelection();
+  song_list->item(0)->setSelected(true);
+  QImage cover(30, 20, QImage::Format_RGB32);
+  cover.fill(Qt::blue);
+  ASSERT_NO_FATAL_FAILURE(DropImageOnCover(&editor, cover));
+  checkbox_embedded_cover->setChecked(true);
+
+  QSignalSpy spy_accepted(&editor, &QDialog::accepted);
+  editor.accept();
+  ASSERT_TRUE(WaitFor([&spy_accepted]() { return spy_accepted.count() > 0; }));
+
+  for (int i = 0; i < songs.count(); ++i) {
+    QImage embedded_cover;
+    const bool has_cover = tagger_client_->LoadCoverImageBlocking(songs.at(i).url().toLocalFile(), embedded_cover).success() && !embedded_cover.isNull();
+    EXPECT_EQ(i < 2, has_cover) << i;
+  }
+  QThreadPool::globalInstance()->waitForDone();
 
 }
 

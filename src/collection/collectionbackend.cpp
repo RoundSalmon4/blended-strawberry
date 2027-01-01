@@ -2073,7 +2073,7 @@ QString CollectionBackend::AlbumWhereClause(const QString &effective_albumartist
     return QLatin1String(CollectionQuery::kNoAlbumArtistWhereClause) + " AND album = :album AND "_L1 + CollectionQuery::DiscWhereClause(disc);
   }
 
-  return "effective_albumartist = :effective_albumartist AND album = :album AND "_L1 + CollectionQuery::DiscWhereClause(disc);
+  return "effective_albumartist = :effective_albumartist AND "_L1 + QLatin1String(CollectionQuery::kNotCompilationWhereClause) + " AND album = :album AND "_L1 + CollectionQuery::DiscWhereClause(disc);
 
 }
 
@@ -2113,8 +2113,9 @@ void CollectionBackend::UpdateEmbeddedAlbumArt(const QString &effective_albumart
   {
     SqlQuery q(db);
     // Removing the embedded cover keeps art_unset, since deleting and unsetting a cover removes the embedded cover after the cover is unset.
+    // A new embedded cover replaces the manual cover, which would otherwise still be shown.
     if (art_embedded) {
-      q.prepare(QStringLiteral("UPDATE %1 SET art_embedded = :art_embedded, art_unset = 0 WHERE %2 AND unavailable = 0").arg(songs_table_, AlbumWhereClause(effective_albumartist, disc)));
+      q.prepare(QStringLiteral("UPDATE %1 SET art_embedded = :art_embedded, art_manual = '', art_unset = 0 WHERE %2 AND unavailable = 0").arg(songs_table_, AlbumWhereClause(effective_albumartist, disc)));
     }
     else {
       q.prepare(QStringLiteral("UPDATE %1 SET art_embedded = :art_embedded WHERE %2 AND unavailable = 0").arg(songs_table_, AlbumWhereClause(effective_albumartist, disc)));
@@ -2161,9 +2162,9 @@ void CollectionBackend::UpdateEmbeddedAlbumArtByUrls(const QList<QUrl> &urls, co
 
   {
     SqlQuery q(db);
-    // Removing the embedded cover keeps art_unset, like in UpdateEmbeddedAlbumArt().
+    // Removing the embedded cover keeps art_unset, and a new embedded cover replaces the manual cover, like in UpdateEmbeddedAlbumArt().
     if (art_embedded) {
-      q.prepare(QStringLiteral("UPDATE %1 SET art_embedded = 1, art_unset = 0 WHERE ROWID = :id").arg(songs_table_));
+      q.prepare(QStringLiteral("UPDATE %1 SET art_embedded = 1, art_manual = '', art_unset = 0 WHERE ROWID = :id").arg(songs_table_));
     }
     else {
       q.prepare(QStringLiteral("UPDATE %1 SET art_embedded = 0 WHERE ROWID = :id").arg(songs_table_));
@@ -2185,6 +2186,7 @@ void CollectionBackend::UpdateEmbeddedAlbumArtByUrls(const QList<QUrl> &urls, co
   for (Song &song : songs) {
     song.set_art_embedded(art_embedded);
     if (art_embedded) {
+      song.clear_art_manual();
       song.set_art_unset(false);
     }
   }
@@ -2222,6 +2224,40 @@ void CollectionBackend::UpdateManualAlbumArt(const QString &effective_albumartis
     Q_EMIT AlbumArtChanged(songs);
     Q_EMIT SongsChanged(songs);
   }
+
+}
+
+void CollectionBackend::UpdateManualSongArtAsync(const QUrl &url, const qint64 beginning, const QUrl &art_manual) {
+
+  QMetaObject::invokeMethod(this, [this, url, beginning, art_manual]() { UpdateManualSongArt(url, beginning, art_manual); }, Qt::QueuedConnection);
+
+}
+
+// Only updates the song, for songs without an album, which would otherwise all be updated as one album.
+void CollectionBackend::UpdateManualSongArt(const QUrl &url, const qint64 beginning, const QUrl &art_manual) {
+
+  QMutexLocker l(db_->Mutex());
+  QSqlDatabase db(db_->Connect());
+
+  Song song = GetSongByUrl(url, beginning);
+  if (!song.is_valid()) return;
+
+  {
+    SqlQuery q(db);
+    q.prepare(QStringLiteral("UPDATE %1 SET art_manual = :art_manual, art_unset = 0 WHERE ROWID = :id").arg(songs_table_));
+    q.BindValue(u":art_manual"_s, art_manual.isValid() ? art_manual.toString(QUrl::FullyEncoded) : ""_L1);
+    q.BindValue(u":id"_s, song.id());
+    if (!q.Exec()) {
+      db_->ReportErrors(q);
+      return;
+    }
+  }
+
+  song.set_art_manual(art_manual);
+  song.set_art_unset(false);
+
+  Q_EMIT AlbumArtChanged(SongList() << song);
+  Q_EMIT SongsChanged(SongList() << song);
 
 }
 
@@ -2281,6 +2317,68 @@ void CollectionBackend::ClearAlbumArt(const QString &effective_albumartist, cons
   if (!songs.isEmpty()) {
     Q_EMIT SongsChanged(songs);
   }
+
+}
+
+void CollectionBackend::ClearDeletedAlbumArtAsync(const QString &effective_albumartist, const QString &album, const int disc, const QList<QUrl> &urls, const QList<QUrl> &art_urls) {
+
+  QMetaObject::invokeMethod(this, [this, effective_albumartist, album, disc, urls, art_urls]() { ClearDeletedAlbumArt(effective_albumartist, album, disc, urls, art_urls); }, Qt::QueuedConnection);
+
+}
+
+// Clears the art of the songs in the files the cover was deleted for, and the deleted cover files of the other songs of the album, like copies of the album in another file type, which keep their embedded cover.
+void CollectionBackend::ClearDeletedAlbumArt(const QString &effective_albumartist, const QString &album, const int disc, const QList<QUrl> &urls, const QList<QUrl> &art_urls) {
+
+  QMutexLocker l(db_->Mutex());
+  QSqlDatabase db(db_->Connect());
+
+  SongList songs;
+  const SongList album_songs = GetAlbumSongsForArtUpdate(db, effective_albumartist, album, disc);
+  for (Song song : album_songs) {
+    if (ClearDeletedArt(song, urls, art_urls)) songs << song;
+  }
+  if (songs.isEmpty()) return;
+
+  {
+    SqlQuery q(db);
+    q.prepare(QStringLiteral("UPDATE %1 SET art_embedded = :art_embedded, art_automatic = :art_automatic, art_manual = :art_manual, art_unset = :art_unset WHERE ROWID = :id").arg(songs_table_));
+
+    ScopedTransaction transaction(&db);
+    if (!transaction.started()) return;
+    for (const Song &song : std::as_const(songs)) {
+      q.BindBoolValue(u":art_embedded"_s, song.art_embedded());
+      q.BindUrlValue(u":art_automatic"_s, song.art_automatic());
+      q.BindUrlValue(u":art_manual"_s, song.art_manual());
+      q.BindBoolValue(u":art_unset"_s, song.art_unset());
+      q.BindValue(u":id"_s, song.id());
+      if (!q.Exec()) {
+        db_->ReportErrors(q);
+        return;
+      }
+    }
+    if (!transaction.Commit()) return;
+  }
+
+  Q_EMIT SongsChanged(songs);
+
+}
+
+// Returns false when nothing of the art of the song was deleted.
+bool CollectionBackend::ClearDeletedArt(Song &song, const QList<QUrl> &urls, const QList<QUrl> &art_urls) {
+
+  const bool clear_all = urls.contains(song.url());
+  const bool clear_art_automatic = !song.art_automatic().isEmpty() && (clear_all || art_urls.contains(song.art_automatic()));
+  const bool clear_art_manual = !song.art_manual().isEmpty() && (clear_all || art_urls.contains(song.art_manual()));
+  if (!clear_art_automatic && !clear_art_manual && !(clear_all && (song.art_embedded() || song.art_unset()))) return false;
+
+  if (clear_art_automatic) song.clear_art_automatic();
+  if (clear_art_manual) song.clear_art_manual();
+  if (clear_all) {
+    song.set_art_embedded(false);
+    song.set_art_unset(false);
+  }
+
+  return true;
 
 }
 

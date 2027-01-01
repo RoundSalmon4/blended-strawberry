@@ -219,6 +219,10 @@ void AnalyzerBase::paintEvent(QPaintEvent *e) {
         lastscope_[x] = static_cast<float>(thescope[i] + thescope[i + 1]) / (2 * (1U << 15U));
         i += 2;
       }
+      // The rest is silent, otherwise it would be the already transformed values of the last frame, which would grow each time they are transformed again.
+      if (scope_frames < lastscope_.size()) {
+        std::fill(lastscope_.begin() + static_cast<Scope::difference_type>(scope_frames), lastscope_.end(), 0.0F);
+      }
 
       transform(lastscope_);
       analyze(p, lastscope_, new_frame_);
@@ -311,6 +315,12 @@ double AnalyzerBase::FrameStep() const {
 
   return static_cast<double>(timeout_) / kDefaultTimeout;
 
+}
+
+// Returns the width of the columns without the space between them, they are wider when the maximum number of columns doesn't fill the width of the analyzer.
+// It's the same whole number of pixels for all columns, so there can be fewer columns than the maximum.
+int AnalyzerBase::ScaledColumnWidth(const int analyzer_width, const int column_width, const int max_columns) {
+  return std::max(column_width, ((analyzer_width + max_columns) / max_columns) - 1);
 }
 
 // Returns a pixmap with the size in device independent pixels and the device pixel ratio of the widget, so what's drawn on it is sharp on high DPI screens.

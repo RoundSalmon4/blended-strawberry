@@ -75,6 +75,18 @@ class TestEngine : public EngineBase {
 
   }
 
+  // Keeps only the first samples, the rest is removed or silent.
+  void KeepSamples(const size_t samples, const bool remove) {
+
+    if (remove) {
+      scope_.resize(samples);
+    }
+    else {
+      std::fill(scope_.begin() + static_cast<Scope::difference_type>(samples), scope_.end(), static_cast<Scope::value_type>(0));
+    }
+
+  }
+
   // Sets the same level for all samples.
   void SetLevel(const int16_t level) { scope_.assign(4096, level); }
 
@@ -156,6 +168,7 @@ class ScopeRecordingAnalyzer : public Analyzer {
 
   using Analyzer::IdleFrames;
   using Analyzer::interpolate;
+  using Analyzer::ScaledColumnWidth;
 
   bool IsTimerActive() const { return Analyzer::timer_.isActive(); }
   bool WaitForTimerStopped() const { return QTest::qWaitFor([this]() { return !IsTimerActive(); }, 2000); }
@@ -227,6 +240,39 @@ void CheckScopeIsOnlyUsedForNewFrames() {
   analyzer.PaintFrame();
   EXPECT_EQ(2, engine->scope_count);
   EXPECT_EQ(frame_scope, analyzer.analyzed_scope);
+
+}
+
+// Regression test: with fewer samples than the analyzer uses, the rest was the already transformed values of the last frame, which were transformed again for each frame until they were infinite.
+template <typename Analyzer>
+void CheckMissingSamplesAreSilent() {
+
+  SharedPtr<TestEngine> engine = make_shared<TestEngine>();
+  engine->SetSamples();
+  engine->SetState(EngineBase::State::Playing);
+
+  ScopeRecordingAnalyzer<Analyzer> analyzer;
+  analyzer.set_engine(engine);
+  analyzer.resize(400, 80);
+  analyzer.show();
+  ASSERT_TRUE(QTest::qWaitForWindowExposed(&analyzer));
+
+  for (const size_t samples : { static_cast<size_t>(1022), static_cast<size_t>(318), static_cast<size_t>(0) }) {
+    SCOPED_TRACE(testing::Message() << samples << " samples");
+    engine->SetSamples();
+    engine->KeepSamples(samples, false);
+    analyzer.PaintFrame();
+    const std::vector<float> silent_scope = analyzer.analyzed_scope;
+    ASSERT_FALSE(silent_scope.empty());
+
+    engine->SetSamples();
+    analyzer.PaintFrame();
+    engine->KeepSamples(samples, true);
+    for (int i = 0; i < 50; ++i) {
+      analyzer.PaintFrame();
+      ASSERT_EQ(silent_scope, analyzer.analyzed_scope) << "Frame " << i;
+    }
+  }
 
 }
 
@@ -343,6 +389,14 @@ TEST(AnalyzerBaseTest, BlockAnalyzerScopeIsOnlyUsedForNewFrames) {
 
 TEST(AnalyzerBaseTest, NyanCatAnalyzerScopeIsOnlyUsedForNewFrames) {
   CheckScopeIsOnlyUsedForNewFrames<NyanCatAnalyzer>();
+}
+
+TEST(AnalyzerBaseTest, NyanCatAnalyzerMissingSamplesAreSilent) {
+  CheckMissingSamplesAreSilent<NyanCatAnalyzer>();
+}
+
+TEST(AnalyzerBaseTest, BlockAnalyzerMissingSamplesAreSilent) {
+  CheckMissingSamplesAreSilent<BlockAnalyzer>();
 }
 
 // Regression test: each time the analyzer was resized, the rainbow moved and the last frame was added again, so while paused, the rainbow was replaced with straight lines.
@@ -631,6 +685,136 @@ TEST(AnalyzerBaseTest, StoppedAnimationTimeIsSameWithAllFramerates) {
     EXPECT_NEAR(40000, times.at(2) - times.at(0), 200);
   }
 
+}
+
+// Regression test: when the palette changed or the analyzer was resized while another window was active, the background got the color of inactive windows, and kept it when the window was activated.
+template <typename Analyzer>
+void CheckBackgroundHasColorOfActiveWindow() {
+
+  const QColor active_color(250, 250, 250);
+  const QColor inactive_color(200, 220, 200);
+
+  SharedPtr<TestEngine> engine = make_shared<TestEngine>();
+  engine->SetSamples();
+  engine->SetState(EngineBase::State::Playing);
+  ScopeRecordingAnalyzer<Analyzer> analyzer;
+  analyzer.set_engine(engine);
+  analyzer.resize(300, 60);
+  analyzer.show();
+  ASSERT_TRUE(QTest::qWaitForWindowExposed(&analyzer));
+
+  QWidget other_window;
+  other_window.show();
+  other_window.activateWindow();
+  ASSERT_TRUE(QTest::qWaitForWindowActive(&other_window));
+  ASSERT_FALSE(analyzer.isActiveWindow());
+
+  QPalette palette = analyzer.palette();
+  palette.setColor(QPalette::Active, QPalette::Window, active_color);
+  palette.setColor(QPalette::Inactive, QPalette::Window, inactive_color);
+  analyzer.setPalette(palette);
+
+  for (const int width : { 300, 350 }) {
+    SCOPED_TRACE(width);
+    analyzer.resize(width, 60);
+    for (int i = 0; i < 5; ++i) {
+      analyzer.PaintFrame();
+    }
+    const QImage image = analyzer.grab().toImage();
+    int active_pixels = 0;
+    int inactive_pixels = 0;
+    for (int y = 0; y < image.height(); ++y) {
+      for (int x = 0; x < image.width(); ++x) {
+        const QRgb color = image.pixel(x, y);
+        // The block analyzer also has a darker color between the bars.
+        if (color == active_color.rgb()) ++active_pixels;
+        if (color == inactive_color.rgb() || color == inactive_color.darker(112).rgb()) ++inactive_pixels;
+      }
+    }
+    EXPECT_GT(active_pixels, 1000);
+    EXPECT_EQ(0, inactive_pixels);
+  }
+
+}
+
+TEST(AnalyzerBaseTest, BlockAnalyzerBackgroundHasColorOfActiveWindow) {
+  CheckBackgroundHasColorOfActiveWindow<BlockAnalyzer>();
+}
+
+TEST(AnalyzerBaseTest, SonogramAnalyzerBackgroundHasColorOfActiveWindow) {
+  CheckBackgroundHasColorOfActiveWindow<SonogramAnalyzer>();
+}
+
+TEST(AnalyzerBaseTest, ScaledColumnsFillTheWidth) {
+
+  using TestAnalyzer = ScopeRecordingAnalyzer<BlockAnalyzer>;
+  EXPECT_EQ(4, TestAnalyzer::ScaledColumnWidth(100, 4, 256));
+  EXPECT_EQ(4, TestAnalyzer::ScaledColumnWidth(1279, 4, 256));
+  EXPECT_EQ(5, TestAnalyzer::ScaledColumnWidth(1280, 4, 256));
+  EXPECT_EQ(5, TestAnalyzer::ScaledColumnWidth(1535, 4, 256));
+  EXPECT_EQ(6, TestAnalyzer::ScaledColumnWidth(1536, 4, 256));
+  for (int width = 160; width < 8000; ++width) {
+    ASSERT_GE(256 * (TestAnalyzer::ScaledColumnWidth(width, 4, 256) + 1) - 1, width);
+  }
+
+}
+
+// All frequencies are shown when scaled, also the highest, and the columns go to the right edge.
+template <typename Analyzer>
+void CheckScaledShowsAllFrequencies() {
+
+  SharedPtr<TestEngine> engine = make_shared<TestEngine>();
+  engine->SetState(EngineBase::State::Playing);
+  for (const int width : { 1279, 1280, 1920, 2560, 3840 }) {
+    ScopeRecordingAnalyzer<Analyzer> analyzer;
+    analyzer.SetScaling(true);
+    analyzer.set_engine(engine);
+    analyzer.resize(width, 60);
+    analyzer.show();
+    ASSERT_TRUE(QTest::qWaitForWindowExposed(&analyzer));
+    ASSERT_EQ(width, analyzer.width());
+    engine->SetTone(0.0, 0.0);
+    for (int i = 0; i < 200; ++i) {
+      analyzer.PaintFrame();
+    }
+    const QImage silent_image = analyzer.grab().toImage();
+
+    for (const double frequency : { 0.1, 0.5, 0.98 }) {
+      SCOPED_TRACE(testing::Message() << "Width " << width << " frequency " << frequency);
+      engine->SetTone(0.0, 0.0);
+      for (int i = 0; i < 200; ++i) {
+        analyzer.PaintFrame();
+      }
+      engine->SetTone(frequency, 16000.0);
+      analyzer.PaintFrame();
+      EXPECT_EQ(256U, analyzer.analyzed_scope.size());
+      const QImage image = analyzer.grab().toImage();
+      int first_x = -1;
+      int last_x = -1;
+      for (int x = 0; x < image.width(); ++x) {
+        for (int y = 0; y < image.height(); ++y) {
+          if (image.pixel(x, y) == silent_image.pixel(x, y)) continue;
+          if (first_x < 0) first_x = x;
+          last_x = x;
+        }
+      }
+      ASSERT_GE(first_x, 0);
+      EXPECT_NEAR(frequency, (first_x + last_x) / 2.0 / image.width(), 0.02);
+    }
+  }
+
+}
+
+TEST(AnalyzerBaseTest, BlockAnalyzerScaledShowsAllFrequencies) {
+  CheckScaledShowsAllFrequencies<BlockAnalyzer>();
+}
+
+TEST(AnalyzerBaseTest, BoomAnalyzerScaledShowsAllFrequencies) {
+  CheckScaledShowsAllFrequencies<BoomAnalyzer>();
+}
+
+TEST(AnalyzerBaseTest, TurbineAnalyzerScaledShowsAllFrequencies) {
+  CheckScaledShowsAllFrequencies<TurbineAnalyzer>();
 }
 
 // Regression test: the wave started in the middle instead of at the first sample, so there was a line from the middle to the first sample at the left edge.
