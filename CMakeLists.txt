@@ -521,17 +521,7 @@ set(SOURCES
   src/core/filewriteguard.cpp
   src/core/filesystemmusicstorage.cpp
   src/core/filesystemwatcherinterface.cpp
-  src/core/mergedproxymodel.cpp
-  src/core/multisortfilterproxy.cpp
   src/core/musicstorage.cpp
-  src/core/networkaccessmanager.cpp
-  src/core/threadsafenetworkdiskcache.cpp
-  src/core/threadsafenetworkdiskcachedevice.cpp
-  src/core/networktimeouts.cpp
-  src/core/networkproxyfactory.cpp
-  src/core/settings.cpp
-  src/core/settingsmigration.cpp
-  src/core/settingsprovider.cpp
   src/core/signalchecker.cpp
   src/core/song.cpp
   src/core/songloader.cpp
@@ -543,22 +533,28 @@ set(SOURCES
   src/core/iconloader.cpp
   src/core/iconmapper.cpp
   src/core/scopedflag.cpp
-  src/core/scopedtransaction.cpp
+  src/core/scopedsqltransaction.cpp
   src/core/translations.cpp
-  src/core/localredirectserver.cpp
   src/core/mimedata.cpp
   src/core/temporaryfile.cpp
   src/core/enginemetadata.cpp
   src/core/songmimedata.cpp
   src/core/platforminterface.cpp
   src/core/standardpaths.cpp
-  src/core/httpbaserequest.cpp
-  src/core/jsonbaserequest.cpp
-  src/core/oauthenticator.cpp
   src/core/appearance.cpp
-  src/core/treesortfilterproxymodel.cpp
+
+  src/network/networkaccessmanager.cpp
+  src/network/threadsafenetworkdiskcache.cpp
+  src/network/threadsafenetworkdiskcachedevice.cpp
+  src/network/networktimeouts.cpp
+  src/network/networkproxyfactory.cpp
+  src/network/localredirectserver.cpp
+  src/network/httpbaserequest.cpp
+  src/network/jsonbaserequest.cpp
+  src/network/oauthenticator.cpp
 
   src/utilities/strutils.cpp
+  src/utilities/htmlutils.cpp
   src/utilities/urlutils.cpp
   src/utilities/envutils.cpp
   src/utilities/colorutils.cpp
@@ -582,6 +578,10 @@ set(SOURCES
   src/utilities/styleutils.cpp
   src/utilities/coveroptions.cpp
   src/utilities/useragent.cpp
+
+  src/models/mergedproxymodel.cpp
+  src/models/multisortfilterproxymodel.cpp
+  src/models/treesortfilterproxymodel.cpp
 
   src/credentialsmanager/credentialsmanager.cpp
   src/credentialsmanager/credentialsresult.cpp
@@ -827,6 +827,9 @@ set(SOURCES
   src/lyrics/letraslyricsprovider.cpp
   src/lyrics/lrcliblyricsprovider.cpp
 
+  src/settings/settings.cpp
+  src/settings/settingsmigration.cpp
+  src/settings/settingsprovider.cpp
   src/settings/settingsdialog.cpp
   src/settings/settingspage.cpp
   src/settings/streamingsettingspage.cpp
@@ -847,7 +850,7 @@ set(SOURCES
   src/settings/transcodersettingspage.cpp
 
   src/dialogs/aboutdialog.cpp
-  src/dialogs/console.cpp
+  src/dialogs/sqlconsoledialog.cpp
   src/dialogs/errordialog.cpp
   src/dialogs/addstreamdialog.cpp
   src/dialogs/userpassdialog.cpp
@@ -984,13 +987,6 @@ set(HEADERS
   src/core/memorydatabase.h
   src/core/deletefiles.h
   src/core/filesystemwatcherinterface.h
-  src/core/mergedproxymodel.h
-  src/core/multisortfilterproxy.h
-  src/core/networkaccessmanager.h
-  src/core/threadsafenetworkdiskcache.h
-  src/core/threadsafenetworkdiskcachedevice.h
-  src/core/networktimeouts.h
-  src/core/settings.h
   src/core/songloader.h
   src/core/taskmanager.h
   src/core/thread.h
@@ -998,13 +994,21 @@ set(HEADERS
   src/core/urlhandler.h
   src/core/mimedata.h
   src/core/stylesheetloader.h
-  src/core/localredirectserver.h
   src/core/songmimedata.h
-  src/core/httpbaserequest.h
-  src/core/jsonbaserequest.h
-  src/core/oauthenticator.h
   src/core/appearance.h
-  src/core/treesortfilterproxymodel.h
+
+  src/network/networkaccessmanager.h
+  src/network/threadsafenetworkdiskcache.h
+  src/network/threadsafenetworkdiskcachedevice.h
+  src/network/networktimeouts.h
+  src/network/localredirectserver.h
+  src/network/httpbaserequest.h
+  src/network/jsonbaserequest.h
+  src/network/oauthenticator.h
+
+  src/models/mergedproxymodel.h
+  src/models/multisortfilterproxymodel.h
+  src/models/treesortfilterproxymodel.h
 
   src/credentialsmanager/credentialsmanager.h
   src/credentialsmanager/credentialsreply.h
@@ -1160,6 +1164,7 @@ set(HEADERS
   src/lyrics/letraslyricsprovider.h
   src/lyrics/lrcliblyricsprovider.h
 
+  src/settings/settings.h
   src/settings/settingsdialog.h
   src/settings/settingspage.h
   src/settings/streamingsettingspage.h
@@ -1181,7 +1186,7 @@ set(HEADERS
 
   src/dialogs/aboutdialog.h
   src/dialogs/errordialog.h
-  src/dialogs/console.h
+  src/dialogs/sqlconsoledialog.h
   src/dialogs/addstreamdialog.h
   src/dialogs/userpassdialog.h
   src/dialogs/deleteconfirmationdialog.h
@@ -1345,7 +1350,7 @@ set(UI
 
   src/dialogs/aboutdialog.ui
   src/dialogs/errordialog.ui
-  src/dialogs/console.ui
+  src/dialogs/sqlconsoledialog.ui
   src/dialogs/addstreamdialog.ui
   src/dialogs/userpassdialog.ui
   src/dialogs/messagedialog.ui

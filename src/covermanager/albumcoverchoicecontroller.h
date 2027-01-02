@@ -50,6 +50,7 @@
 #include "confirmedcoverfiles.h"
 
 class QFileDialog;
+class QThreadPool;
 class QAction;
 class QActionGroup;
 class QMenu;
@@ -184,6 +185,7 @@ class AlbumCoverChoiceController : public QWidget {
   void ClearDeletedAlbumCover(Song &song, const QList<QUrl> &urls, const QList<QUrl> &art_urls);
   bool SaveCoverDataToFile(const QString &filename, const QByteArray &image_data);
   void SaveCoverEmbeddedToSong(const Song &song, const QString &cover_filename, const QByteArray &image_data, const QString &mime_type, const quint64 cover_save_id);
+  void SaveCoverFileToCollectionSongs(const SongList &songs, const QString &cover_filename, const QByteArray &image_data, const QString &mime_type);
   static QString FileCoverKey(const Song::Source source, const QUrl &url);
   static QString AlbumCoverKey(const Song &song);
   void CoverRemoved(const Song &song);
@@ -223,6 +225,7 @@ class AlbumCoverChoiceController : public QWidget {
   QList<Song> cover_save_tasks_;
   QHash<Song, bool> cover_save_results_;
   QMutex mutex_cover_save_tasks_;
+  QThreadPool *cover_save_thread_pool_;
   quint64 last_cover_save_id_;
   QHash<QString, quint64> removed_covers_;
 

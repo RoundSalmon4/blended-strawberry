@@ -65,8 +65,8 @@
 
 #include "core/logging.h"
 #include "core/standardpaths.h"
-#include "core/settings.h"
-#include "core/settingsmigration.h"
+#include "settings/settings.h"
+#include "settings/settingsmigration.h"
 
 #include "utilities/envutils.h"
 #include "utilities/styleutils.h"
@@ -96,7 +96,7 @@
 
 #include "core/iconloader.h"
 #include "core/commandlineoptions.h"
-#include "core/networkproxyfactory.h"
+#include "network/networkproxyfactory.h"
 
 #include "core/application.h"
 #include "core/database.h"
